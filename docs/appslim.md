@@ -101,7 +101,7 @@ KOReader、Moon+ Reader Pro、EinkBro、Readrops、Feeder、Material Files、Mar
 ### 不背单词 / LangEasy（`cn.com.langeasy.LangEasyLexis` 5.11.10 / 377）
 
 - **症状**：友盟推送 provider / service 声明在主进程，慢机冷启动易拖过 AMS provider 10 秒上限。
-- **处理**：停用友盟推送 7 个组件，不改 APK（带爱加密壳），游客登录与词书列表加载正常。
+- **处理**：停用友盟推送及阿里 ACCS/Agoo 共 11 个组件（实测含 `com.taobao.accs.data.MsgDistributeService` / `ChannelService` / `UmengMessageHandlerService`，未禁用时慢机冷启动易触发 `am_anr` 与 `am_service_crashed_too_much` 被杀回 VeraHome），不改 APK（带爱加密壳），游客登录与词书列表加载正常。
 
 ### 番茄免费小说 5.6.3.32（`com.dragon.read` / `56332`）与 Rust 防卡顿守护进程（`vdfanqie`）
 

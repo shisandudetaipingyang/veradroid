@@ -21,7 +21,7 @@ bad_p1=$(awk '
 ' "$C")
 [ -z "$bad_p1" ] || fail "P1: $bad_p1"
 
-for pkg_cnt in "com.maimemo.android.momo:5" "cn.com.langeasy.LangEasyLexis:7"; do
+for pkg_cnt in "com.maimemo.android.momo:5" "cn.com.langeasy.LangEasyLexis:11"; do
     pkg=${pkg_cnt%:*}; want_n=${pkg_cnt#*:}
     for mem in 480000 1000000; do
         got=$(VD=host/pw6 SYS=/nonexistent W=/tmp X=/tmp MEMKB=$mem sh -c '
@@ -34,6 +34,9 @@ for pkg_cnt in "com.maimemo.android.momo:5" "cn.com.langeasy.LangEasyLexis:7"; d
         [ "$got" = "on:$want_n" ] || fail "P1 ($pkg mem=$mem): got $got, want on:$want_n"
     done
 done
+
+grep -q "cn.com.langeasy.LangEasyLexis \* com.taobao.accs.data.MsgDistributeService" "$C" || fail "P1: langeasy missing ACCS MsgDistributeService"
+grep -q "cn.com.langeasy.LangEasyLexis \* com.taobao.accs.ChannelService" "$C" || fail "P1: langeasy missing ACCS ChannelService"
 
 # P2: appprofiles.conf parity & both apps present with valid keys
 for h in k49 legacy; do
