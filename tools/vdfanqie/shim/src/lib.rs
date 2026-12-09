@@ -1,351 +1,183 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `libvdfanqie_shim.so` — In-process `LD_PRELOAD` Rust shim for 番茄免费小说 5.6.3.32 (`com.dragon.read`).
-//!
-//! Modeled on VeraDroid Mini's `vdshim_v4.c`, with zero external crate dependencies:
-//!   1. `setpriority()` clamp + lock-free 64-slot atomic TID cache (prevents worker/network/decode
-//!      pools from self-deprioritizing while pushing telemetry/APM/push/ad threads to nice 15/19).
-//!   2. O(1) `getaddrinfo()` telemetry/ad/push domain blocker (`EAI_NONAME`), strictly preserving
-//!      reading, bookshelf, bookstore, login, and image CDN domains.
-//!   3. Skia CJK font cache tuner (`8 MB` / `16384` entries) via `dlsym(RTLD_DEFAULT, ...)`.
-//!   4. Selective Fast-IO (`fsync` / `fdatasync` / `syncfs`): skips blocking eMMC fsync on `-wal`
-//!      SQLite journals and log/APM/telemetry paths when `/dev/kfb/fastio` (or `VDFANQIE_FASTIO_FLAG`)
-//!      is `1`, or all fds when `2`.
-//!   5. Periodic 5s in-process thread tuner scanning `/proc/self/task`.
-
 use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr};
 use std::fs;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering};
 
 const PRIO_PROCESS: c_int = 0;
 const F_GETFD: c_int = 1;
-
-#[cfg(target_os = "android")]
-const EAI_NONAME: c_int = 8;
-#[cfg(not(target_os = "android"))]
-const EAI_NONAME: c_int = -2;
-
-const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
+const EBADF: c_int = 9;
+const ENOSYS: c_int = 38;
+#[cfg(target_os = "android")] const EAI_NONAME: c_int = 8;
+#[cfg(not(target_os = "android"))] const EAI_NONAME: c_int = -2;
 const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
 
 pub const BLOCKED_TELEMETRY_DOMAINS: &[&str] = &[
-    "log.snssdk.com",
-    "log-lq.snssdk.com",
-    "log-hl.snssdk.com",
-    "mon.snssdk.com",
-    "monsetting.toutiao.com",
-    "apmplus.volces.com",
-    "mcs.snssdk.com",
-    "toblog.ctobsnssdk.com",
-    "tobapplog.ctobsnssdk.com",
-    "extlog.snssdk.com",
-    "ulogs.umeng.com",
-    "alog.umeng.com",
-    "plbslog.umeng.com",
-    "pangolin-sdk-toutiao.com",
-    "pglstatp-toutiao.com",
-    "ad.toutiao.com",
-    "dm.toutiao.com",
-    "frontier.snssdk.com",
-    "ichannel.snssdk.com",
-    "push.umeng.com",
-    "xmpush.xiaomi.com",
+    "log.snssdk.com", "log-lq.snssdk.com", "log-hl.snssdk.com", "mon.snssdk.com",
+    "monsetting.toutiao.com", "apmplus.volces.com", "mcs.snssdk.com", "toblog.ctobsnssdk.com",
+    "tobapplog.ctobsnssdk.com", "extlog.snssdk.com", "ulogs.umeng.com", "alog.umeng.com",
+    "plbslog.umeng.com", "pangolin-sdk-toutiao.com", "pglstatp-toutiao.com", "ad.toutiao.com",
+    "dm.toutiao.com", "frontier.snssdk.com", "ichannel.snssdk.com", "push.umeng.com", "xmpush.xiaomi.com",
 ];
 
-// 0 = uninitialized, 1 = not fanqie, 2 = active fanqie
 static G_PROC_STATE: AtomicI32 = AtomicI32::new(0);
 static G_SKIA_TUNED: AtomicI32 = AtomicI32::new(0);
 static G_THR_LAST_SEC: AtomicI64 = AtomicI64::new(-100);
 static G_FASTIO_LAST_SEC: AtomicI64 = AtomicI64::new(-100);
 static G_FASTIO_CACHED: AtomicI32 = AtomicI32::new(0);
-
-// Lock-free 64-slot atomic TID classification cache:
-// bits [31..2] = tid, bits [1..0] = code (1=normal/clamp, 2=nice 15, 3=nice 19)
 const TID_CACHE_MASK: usize = 63;
 static G_TID_PRIO_CACHE: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+static NEXT_SETPRIORITY: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static NEXT_GETADDRINFO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static NEXT_FSYNC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static NEXT_FDATASYNC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static NEXT_SYNCFS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
-#[repr(C)]
-struct Timespec {
-    tv_sec: c_long,
-    tv_nsec: c_long,
-}
-
+#[repr(C)] struct Timespec { tv_sec: c_long, tv_nsec: c_long }
 extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
     fn getpid() -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn syscall(num: c_long, ...) -> c_long;
+    #[cfg(target_os = "android")] fn __errno() -> *mut c_int;
+    #[cfg(not(target_os = "android"))] fn __errno_location() -> *mut c_int;
 }
+#[cfg(target_arch = "x86_64")] const SYS_GETTID: c_long = 186;
+#[cfg(target_arch = "arm")] const SYS_GETTID: c_long = 224;
+#[cfg(target_arch = "aarch64")] const SYS_GETTID: c_long = 178;
 
-#[cfg(target_arch = "x86_64")]
-const SYS_GETTID: c_long = 186;
-#[cfg(target_arch = "arm")]
-const SYS_GETTID: c_long = 224;
-#[cfg(target_arch = "aarch64")]
-const SYS_GETTID: c_long = 178;
-
+#[inline(always)] unsafe fn errno_ptr() -> *mut c_int {
+    #[cfg(target_os = "android")] { __errno() }
+    #[cfg(not(target_os = "android"))] { __errno_location() }
+}
+#[inline(always)] unsafe fn resolve_next(slot: &AtomicPtr<c_void>, sym: &'static [u8]) -> *mut c_void {
+    let p = slot.load(Ordering::Acquire);
+    if !p.is_null() { return p; }
+    let r = dlsym(RTLD_NEXT, sym.as_ptr() as *const c_char);
+    if !r.is_null() { slot.store(r, Ordering::Release); }
+    r
+}
 fn mono_sec() -> i64 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
-    const CLOCK_MONOTONIC: c_int = 1;
-    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } == 0 {
-        ts.tv_sec as i64
-    } else {
-        0
-    }
+    if unsafe { clock_gettime(1, &mut ts) } == 0 { ts.tv_sec as i64 } else { 0 }
 }
 
-/// Pure-Rust case-insensitive domain suffix matcher (zero heap allocation).
+/// O(1) length/suffix-dispatched case-insensitive domain blocker (zero heap allocation).
 pub fn is_blocked_telemetry_host(host: &str) -> bool {
-    let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() {
-        return false;
-    }
-    let h_bytes = trimmed.as_bytes();
-    for &sfx in BLOCKED_TELEMETRY_DOMAINS {
-        let s_bytes = sfx.as_bytes();
-        if h_bytes.len() < s_bytes.len() {
-            continue;
-        }
-        if h_bytes.len() > s_bytes.len() && h_bytes[h_bytes.len() - s_bytes.len() - 1] != b'.' {
-            continue;
-        }
-        let tail = &h_bytes[h_bytes.len() - s_bytes.len()..];
-        if tail.eq_ignore_ascii_case(s_bytes) {
-            return true;
-        }
-    }
-    false
+    let h = host.trim_end_matches('.').as_bytes();
+    let n = h.len();
+    if n < 14 || !h[n - 4..].eq_ignore_ascii_case(b".com") { return false; }
+    let list: &[&[u8]] = match h[n - 5].to_ascii_lowercase() {
+        b's' => &[b"apmplus.volces.com"],
+        b'i' => &[b"xmpush.xiaomi.com"],
+        b'g' => &[b"alog.umeng.com", b"push.umeng.com", b"ulogs.umeng.com", b"plbslog.umeng.com"],
+        b'o' => &[b"ad.toutiao.com", b"dm.toutiao.com", b"pglstatp-toutiao.com", b"monsetting.toutiao.com", b"pangolin-sdk-toutiao.com"],
+        b'k' if h[n - 11] == b'.' => match h[n - 12].to_ascii_lowercase() {
+            b'g' => &[b"log.snssdk.com", b"extlog.snssdk.com"],
+            b'n' => &[b"mon.snssdk.com"], b's' => &[b"mcs.snssdk.com"], b'q' => &[b"log-lq.snssdk.com"],
+            b'l' => &[b"log-hl.snssdk.com", b"ichannel.snssdk.com"], b'r' => &[b"frontier.snssdk.com"],
+            _ => return false,
+        },
+        b'k' if h[n - 11].eq_ignore_ascii_case(&b'b') => &[b"toblog.ctobsnssdk.com", b"tobapplog.ctobsnssdk.com"],
+        _ => return false,
+    };
+    list.iter().any(|s| n >= s.len() && (n == s.len() || h[n - s.len() - 1] == b'.') && h[n - s.len()..].eq_ignore_ascii_case(s))
 }
 
-/// Thread classification for `com.dragon.read` internal threads.
-/// Returns `Some(19)` for pure telemetry/APM/push/ad, `Some(15)` for background metrics/tinker/gecko,
-/// and `None` for normal UI, RenderThread, network, and image/book decode pools.
+#[inline(always)] fn sw(hay: &[u8], n: &[u8]) -> bool { hay.len() >= n.len() && hay[..n.len()].eq_ignore_ascii_case(n) }
+
+/// Zero-allocation thread classification for `com.dragon.read` internal threads.
 pub fn match_thread_nice(comm: &str) -> Option<i32> {
-    let lower = comm.to_ascii_lowercase();
-    const NICE_19: &[&str] = &[
-        "apm", "npth", "upload", "report", "umeng", "accs",
-        "agoo", "mipush", "hms", "pangle", "csj", "luckydog",
-    ];
-    if NICE_19.iter().any(|p| lower.contains(p)) {
-        return Some(19);
+    let b = comm.as_bytes();
+    if b.len() < 3 { return None; }
+    let mut nice15 = false;
+    for i in 0..b.len() {
+        let r = &b[i..];
+        match b[i].to_ascii_lowercase() {
+            b'a' if sw(r, b"apm") || sw(r, b"accs") || sw(r, b"agoo") => return Some(19),
+            b'c' if sw(r, b"csj") => return Some(19),
+            b'h' if sw(r, b"hms") => return Some(19),
+            b'n' if sw(r, b"npth") => return Some(19),
+            b'r' if sw(r, b"report") => return Some(19),
+            b'u' if sw(r, b"upload") || sw(r, b"umeng") => return Some(19),
+            b'l' => if sw(r, b"luckydog") { return Some(19); } else if sw(r, b"log_") { nice15 = true; },
+            b'm' => if sw(r, b"mipush") { return Some(19); } else if sw(r, b"metrics") { nice15 = true; },
+            b'p' => if sw(r, b"pangle") { return Some(19); } else if sw(r, b"push_") { nice15 = true; },
+            b'g' if sw(r, b"gecko") => nice15 = true,
+            b't' if sw(r, b"tinker") || sw(r, b"tracker") => nice15 = true,
+            _ => {}
+        }
     }
-    const NICE_15: &[&str] = &[
-        "tinker", "gecko", "push_", "log_", "metrics", "tracker",
-    ];
-    if NICE_15.iter().any(|p| lower.contains(p)) {
-        return Some(15);
-    }
-    None
+    if nice15 { Some(15) } else { None }
 }
 
 /// Checks if a file path is a SQLite WAL journal or telemetry/log file safe to skip blocking fsync.
 pub fn is_wal_or_log_path(path: &str) -> bool {
-    if path.ends_with("-wal") {
-        return true;
-    }
-    const PATS: &[&str] = &[
-        "/log/", "/logs/", "/apm/", "/npth/", "/umeng/", "applog", "ttnet_log",
-    ];
-    PATS.iter().any(|p| path.contains(p))
+    path.ends_with("-wal") || ["/log/", "/logs/", "/apm/", "/npth/", "/umeng/", "applog", "ttnet_log"].iter().any(|p| path.contains(p))
 }
 
 fn is_fanqie_proc() -> bool {
     let cur = G_PROC_STATE.load(Ordering::Relaxed);
-    if cur != 0 {
-        return cur == 2;
-    }
-    let active = if std::env::var_os("VDFANQIE_SHIM_FORCE")
-        .map(|v| v == "1")
-        .unwrap_or(false)
-    {
-        true
-    } else if let Ok(bytes) = fs::read("/proc/self/cmdline") {
-        let cmd = bytes
-            .split(|&b| b == 0)
-            .next()
-            .and_then(|s| std::str::from_utf8(s).ok())
-            .unwrap_or("");
-        !cmd.starts_with("zygote")
-            && !cmd.starts_with("/system/bin/app_process")
-            && !cmd.starts_with("-Xzygote")
-            && cmd.starts_with("com.dragon.read")
-    } else {
-        false
-    };
+    if cur != 0 { return cur == 2; }
+    let active = std::env::var_os("VDFANQIE_SHIM_FORCE").is_some_and(|v| v == "1")
+        || fs::read("/proc/self/cmdline").ok().is_some_and(|b| b.split(|&x| x == 0).next().and_then(|s| std::str::from_utf8(s).ok()).unwrap_or("").starts_with("com.dragon.read"));
     G_PROC_STATE.store(if active { 2 } else { 1 }, Ordering::Relaxed);
     active
 }
 
-fn read_tid_comm(tid: i32) -> Option<String> {
-    if tid <= 0 {
-        return None;
-    }
-    let path = format!("/proc/self/task/{tid}/comm");
-    fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-}
-
 fn classify_thread_cached(tid: i32) -> Option<i32> {
-    if tid > 0 && (tid as u32) < (1u32 << 30) {
-        let idx = (tid as usize) & TID_CACHE_MASK;
-        let entry = G_TID_PRIO_CACHE[idx].load(Ordering::Relaxed);
-        if (entry >> 2) == (tid as u32) {
-            return match entry & 3 {
-                1 => None,
-                2 => Some(15),
-                3 => Some(19),
-                _ => None,
-            };
-        }
+    let cacheable = tid > 0 && (tid as u32) < (1u32 << 30);
+    let idx = (tid as usize) & TID_CACHE_MASK;
+    if cacheable {
+        let e = G_TID_PRIO_CACHE[idx].load(Ordering::Relaxed);
+        if (e >> 2) == (tid as u32) { return match e & 3 { 2 => Some(15), 3 => Some(19), _ => None }; }
     }
-    let comm = read_tid_comm(tid)?;
-    let cls = match_thread_nice(&comm);
-    if tid > 0 && (tid as u32) < (1u32 << 30) {
-        let code: u32 = match cls {
-            Some(15) => 2,
-            Some(19) => 3,
-            _ => 1,
-        };
-        let idx = (tid as usize) & TID_CACHE_MASK;
-        G_TID_PRIO_CACHE[idx].store(((tid as u32) << 2) | code, Ordering::Relaxed);
-    }
+    let comm = (tid > 0).then(|| fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok()).flatten()?;
+    let cls = match_thread_nice(comm.trim());
+    if cacheable { G_TID_PRIO_CACHE[idx].store(((tid as u32) << 2) | match cls { Some(15) => 2, Some(19) => 3, _ => 1 }, Ordering::Relaxed); }
     cls
 }
 
-unsafe fn real_setpriority(which: c_int, who: c_uint, prio: c_int) -> c_int {
-    type FnType = unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int;
-    let sym = dlsym(RTLD_NEXT, b"setpriority\0".as_ptr() as *const c_char);
-    if sym.is_null() {
-        return -1;
-    }
-    let f: FnType = std::mem::transmute(sym);
-    f(which, who, prio)
-}
-
-fn write_status_atomic(mb: usize) {
-    let pid = unsafe { getpid() };
-    let msg = format!("pid={pid} font_cache_mb={mb}\n");
-    if let Ok(custom) = std::env::var("VDFANQIE_SHIM_STATUS") {
-        let tmp = format!("{custom}.tmp.{pid}");
-        if fs::write(&tmp, &msg).is_ok() {
-            if fs::rename(&tmp, &custom).is_err() {
-                let _ = fs::remove_file(&tmp);
+fn fanqie_tick() {
+    if !is_fanqie_proc() { return; }
+    let now = mono_sec();
+    if G_SKIA_TUNED.load(Ordering::Acquire) == 0 {
+        let lim = unsafe { dlsym(std::ptr::null_mut(), b"_ZN10SkGraphics17SetFontCacheLimitEj\0".as_ptr() as *const c_char) };
+        if !lim.is_null() && G_SKIA_TUNED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let mb = std::env::var("VDFANQIE_SKIA_CACHE_MB").ok().and_then(|s| s.trim().parse::<usize>().ok()).map_or(8, |v| v.clamp(2, 32));
+            unsafe {
+                std::mem::transmute::<_, unsafe extern "C" fn(usize)>(lim)(mb * 1024 * 1024);
+                let cnt = dlsym(std::ptr::null_mut(), b"_ZN10SkGraphics22SetFontCacheCountLimitEi\0".as_ptr() as *const c_char);
+                if !cnt.is_null() { std::mem::transmute::<_, unsafe extern "C" fn(c_int)>(cnt)(16384); }
+            }
+            let pid = unsafe { getpid() };
+            let msg = format!("pid={pid} font_cache_mb={mb}\n");
+            let custom = std::env::var("VDFANQIE_SHIM_STATUS").ok();
+            for p in [custom.as_deref().unwrap_or("/data/local/tmp/vdfanqie_shim.status"), if custom.is_some() { "" } else { "/data/data/com.dragon.read/cache/vdfanqie_shim.status" }].into_iter().filter(|s| !s.is_empty()) {
+                let tmp = format!("{p}.tmp.{pid}");
+                if fs::write(&tmp, &msg).is_ok() { if fs::rename(&tmp, p).is_ok() { break; } let _ = fs::remove_file(&tmp); }
             }
         }
-        return;
     }
-    for path in &[
-        "/data/local/tmp/vdfanqie_shim.status",
-        "/data/data/com.dragon.read/cache/vdfanqie_shim.status",
-    ] {
-        let tmp = format!("{path}.tmp.{pid}");
-        if fs::write(&tmp, &msg).is_ok() {
-            if fs::rename(&tmp, path).is_ok() {
-                return;
-            }
-            let _ = fs::remove_file(&tmp);
-        }
-    }
-}
-
-fn tune_skia_once() {
-    if G_SKIA_TUNED.load(Ordering::Acquire) != 0 {
-        return;
-    }
-    let limit_sym = unsafe {
-        dlsym(
-            RTLD_DEFAULT,
-            b"_ZN10SkGraphics17SetFontCacheLimitEj\0".as_ptr() as *const c_char,
-        )
-    };
-    if limit_sym.is_null() {
-        return;
-    }
-    if G_SKIA_TUNED
-        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    let mb: usize = std::env::var("VDFANQIE_SKIA_CACHE_MB")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .map(|v| v.clamp(2, 32))
-        .unwrap_or(8);
-
-    type SetLimitFn = unsafe extern "C" fn(usize);
-    type SetCountFn = unsafe extern "C" fn(c_int);
-    unsafe {
-        let f_limit: SetLimitFn = std::mem::transmute(limit_sym);
-        f_limit(mb * 1024 * 1024);
-        let cnt_sym = dlsym(
-            RTLD_DEFAULT,
-            b"_ZN10SkGraphics22SetFontCacheCountLimitEi\0".as_ptr() as *const c_char,
-        );
-        if !cnt_sym.is_null() {
-            let f_cnt: SetCountFn = std::mem::transmute(cnt_sym);
-            f_cnt(16384);
-        }
-    }
-    write_status_atomic(mb);
-}
-
-fn tune_threads_periodic(now_sec: i64) {
     let prev = G_THR_LAST_SEC.load(Ordering::Relaxed);
-    if prev != -100 && now_sec >= prev && now_sec - prev < 5 {
-        return;
-    }
-    if G_THR_LAST_SEC
-        .compare_exchange(prev, now_sec, Ordering::AcqRel, Ordering::Relaxed)
-        .is_err()
-    {
-        return;
-    }
-    if let Ok(entries) = fs::read_dir("/proc/self/task") {
-        for entry in entries.flatten() {
-            let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
-                continue;
-            };
-            if let Some(comm) = read_tid_comm(tid) {
-                if let Some(target) = match_thread_nice(&comm) {
-                    unsafe {
-                        let _ = real_setpriority(PRIO_PROCESS, tid as c_uint, target);
-                    }
+    if (prev == -100 || now < prev || now - prev >= 5) && G_THR_LAST_SEC.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        if let Ok(entries) = fs::read_dir("/proc/self/task") {
+            for tid in entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()) {
+                if let Some(target) = fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok().and_then(|c| match_thread_nice(c.trim())) {
+                    unsafe { let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0"); if !p.is_null() { let _ = std::mem::transmute::<_, unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int>(p)(PRIO_PROCESS, tid as c_uint, target); } }
                 }
             }
         }
     }
 }
 
-fn fanqie_tick() {
-    if !is_fanqie_proc() {
-        return;
-    }
-    let now = mono_sec();
-    tune_skia_once();
-    tune_threads_periodic(now);
-}
-
-fn read_fastio_mode_from(path: &str) -> i32 {
-    let Ok(s) = fs::read_to_string(path) else {
-        return 0;
-    };
-    match s.as_bytes().first().copied() {
-        Some(b'2') => 2,
-        Some(b'1') => 1,
-        _ => 0,
-    }
-}
-
 fn fastio_mode() -> i32 {
-    if let Ok(flag_path) = std::env::var("VDFANQIE_FASTIO_FLAG") {
-        if !flag_path.is_empty() {
-            return read_fastio_mode_from(&flag_path);
-        }
-    }
-    let now = mono_sec();
-    let prev = G_FASTIO_LAST_SEC.load(Ordering::Relaxed);
+    let rd = |p: &str| match fs::read_to_string(p).ok().as_deref().and_then(|s| s.as_bytes().first().copied()) { Some(b'2') => 2, Some(b'1') => 1, _ => 0 };
+    if let Ok(fp) = std::env::var("VDFANQIE_FASTIO_FLAG") { if !fp.is_empty() { return rd(&fp); } }
+    let (now, prev) = (mono_sec(), G_FASTIO_LAST_SEC.load(Ordering::Relaxed));
     if prev == -100 || now < prev || now - prev >= 10 {
-        let mode = read_fastio_mode_from("/dev/kfb/fastio");
+        let mode = rd("/dev/kfb/fastio");
         G_FASTIO_CACHED.store(mode, Ordering::Relaxed);
         G_FASTIO_LAST_SEC.store(now, Ordering::Relaxed);
         return mode;
@@ -353,115 +185,47 @@ fn fastio_mode() -> i32 {
     G_FASTIO_CACHED.load(Ordering::Relaxed)
 }
 
-fn fastio_should_skip(fd: c_int) -> bool {
-    let mode = fastio_mode();
-    if mode == 0 {
-        return false;
+unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym: &'static [u8]) -> c_int {
+    let saved = *errno_ptr();
+    let skip = if is_syncfs { fastio_mode() != 0 } else {
+        fanqie_tick();
+        match fastio_mode() { 0 => false, 2 => true, _ => !is_fanqie_proc() || fs::read_link(format!("/proc/self/fd/{fd}")).ok().and_then(|p| p.to_str().map(is_wal_or_log_path)).unwrap_or(false) }
+    };
+    if skip {
+        if fd < 0 || fcntl(fd, F_GETFD) < 0 { *errno_ptr() = EBADF; return -1; }
+        *errno_ptr() = saved;
+        return 0;
     }
-    if mode == 2 {
-        return true;
-    }
-    if is_fanqie_proc() {
-        if let Ok(link) = fs::read_link(format!("/proc/self/fd/{fd}")) {
-            if let Some(p) = link.to_str() {
-                return is_wal_or_log_path(p);
-            }
-        }
-        return false;
-    }
-    true
+    let p = resolve_next(slot, sym);
+    if p.is_null() { *errno_ptr() = ENOSYS; return -1; }
+    *errno_ptr() = saved;
+    std::mem::transmute::<_, unsafe extern "C" fn(c_int) -> c_int>(p)(fd)
 }
 
-fn fastio_check_fd(fd: c_int) -> c_int {
-    if fd < 0 || unsafe { fcntl(fd, F_GETFD) } < 0 {
-        -1
-    } else {
-        0
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn setpriority(which: c_int, who: c_uint, mut prio: c_int) -> c_int {
+#[no_mangle] pub unsafe extern "C" fn setpriority(which: c_int, who: c_uint, mut prio: c_int) -> c_int {
+    let saved = *errno_ptr();
     if which == PRIO_PROCESS && prio > 0 && is_fanqie_proc() {
-        let tid = if who == 0 {
-            syscall(SYS_GETTID) as i32
-        } else {
-            who as i32
-        };
-        if classify_thread_cached(tid).is_none() {
-            prio = 0;
-        }
+        let tid = if who == 0 { syscall(SYS_GETTID) as i32 } else { who as i32 };
+        if classify_thread_cached(tid).is_none() { prio = 0; }
     }
-    real_setpriority(which, who, prio)
+    let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0");
+    if p.is_null() { *errno_ptr() = ENOSYS; return -1; }
+    *errno_ptr() = saved;
+    std::mem::transmute::<_, unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int>(p)(which, who, prio)
 }
-
-#[no_mangle]
-pub unsafe extern "C" fn getaddrinfo(
-    node: *const c_char,
-    service: *const c_char,
-    hints: *const c_void,
-    res: *mut *mut c_void,
-) -> c_int {
+#[no_mangle] pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const c_void, res: *mut *mut c_void) -> c_int {
+    let saved = *errno_ptr();
     if !node.is_null() && is_fanqie_proc() {
-        if let Ok(host) = CStr::from_ptr(node).to_str() {
-            if is_blocked_telemetry_host(host) {
-                return EAI_NONAME;
-            }
-        }
+        if let Ok(host) = CStr::from_ptr(node).to_str() { if is_blocked_telemetry_host(host) { *errno_ptr() = saved; return EAI_NONAME; } }
     }
-    type FnType =
-        unsafe extern "C" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> c_int;
-    let sym = dlsym(RTLD_NEXT, b"getaddrinfo\0".as_ptr() as *const c_char);
-    if sym.is_null() {
-        return EAI_NONAME;
-    }
-    let f: FnType = std::mem::transmute(sym);
-    f(node, service, hints, res)
+    let p = resolve_next(&NEXT_GETADDRINFO, b"getaddrinfo\0");
+    if p.is_null() { *errno_ptr() = saved; return EAI_NONAME; }
+    *errno_ptr() = saved;
+    std::mem::transmute::<_, unsafe extern "C" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> c_int>(p)(node, service, hints, res)
 }
-
-#[no_mangle]
-pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
-    fanqie_tick();
-    if fastio_should_skip(fd) {
-        return fastio_check_fd(fd);
-    }
-    type FnType = unsafe extern "C" fn(c_int) -> c_int;
-    let sym = dlsym(RTLD_NEXT, b"fsync\0".as_ptr() as *const c_char);
-    if sym.is_null() {
-        return -1;
-    }
-    let f: FnType = std::mem::transmute(sym);
-    f(fd)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int {
-    fanqie_tick();
-    if fastio_should_skip(fd) {
-        return fastio_check_fd(fd);
-    }
-    type FnType = unsafe extern "C" fn(c_int) -> c_int;
-    let sym = dlsym(RTLD_NEXT, b"fdatasync\0".as_ptr() as *const c_char);
-    if sym.is_null() {
-        return -1;
-    }
-    let f: FnType = std::mem::transmute(sym);
-    f(fd)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int {
-    if fastio_mode() != 0 {
-        return fastio_check_fd(fd);
-    }
-    type FnType = unsafe extern "C" fn(c_int) -> c_int;
-    let sym = dlsym(RTLD_NEXT, b"syncfs\0".as_ptr() as *const c_char);
-    if sym.is_null() {
-        return -1;
-    }
-    let f: FnType = std::mem::transmute(sym);
-    f(fd)
-}
+#[no_mangle] pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { hook_fd_sync(fd, false, &NEXT_FSYNC, b"fsync\0") }
+#[no_mangle] pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int { hook_fd_sync(fd, false, &NEXT_FDATASYNC, b"fdatasync\0") }
+#[no_mangle] pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int { hook_fd_sync(fd, true, &NEXT_SYNCFS, b"syncfs\0") }
 
 #[cfg(test)]
 mod tests {

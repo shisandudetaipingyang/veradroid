@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Authoritative component, thread, and subprocess registry for
-//! 番茄免费小说 5.6.3.32 (`com.dragon.read`, `versionCode 56332`).
-
 pub const PACKAGE: &str = "com.dragon.read";
 pub const TARGET_VERSION_CODE: u32 = 56332;
 pub const TARGET_VERSION_NAME: &str = "5.6.3.32";
 pub const DISPLAY_PROFILE: &str = "KFB_SMOOTH=2;KFB_FLASH=12;OEC_FLING=1;OEC_SMOOTH=1;OEC_TOAST=1;OEC_DLGBORDER=1;OEC_PAGEKEY=1";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentSpec {
     pub name: &'static str,
@@ -14,20 +10,13 @@ pub struct ComponentSpec {
     pub kind: &'static str,
     pub reason: &'static str,
 }
-
-/// 62 verified non-essential background/bloat components from `com.dragon.read` 5.6.3.32.
-/// Excludes main-process ContentProviders, `:downloader`, `:sandboxed_process*`, and
-/// `:privileged_process*` so reading, bookshelf, bookstore, login, and WebView never break.
 pub const SLIM_COMPONENTS: &[ComponentSpec] = &[
-    // :push (7)
     ComponentSpec { name: "com.ss.android.message.NotifyService", process: ":push", kind: "service", reason: "ByteDance push daemon" },
     ComponentSpec { name: "com.ss.android.message.log.LogService", process: ":push", kind: "service", reason: "Push log upload" },
     ComponentSpec { name: "com.bytedance.push.alliance.partner.Provider4", process: ":push", kind: "provider", reason: "Push alliance wake" },
     ComponentSpec { name: "com.ss.android.newmedia.redbadge.RedBadgePushProcessService", process: ":push", kind: "service", reason: "Launcher red-badge service" },
     ComponentSpec { name: "com.bytedance.common.process.service.CrossProcessServiceForPush", process: ":push", kind: "service", reason: "Cross-process push IPC" },
     ComponentSpec { name: "com.bytedance.common.wschannel.server.WsChannelService", process: ":push", kind: "service", reason: "Push WebSocket keepalive" },
-
-    // :pushservice (14)
     ComponentSpec { name: "com.taobao.agoo.AgooCommondReceiver", process: ":pushservice", kind: "receiver", reason: "Umeng/Agoo push receiver" },
     ComponentSpec { name: "com.bytedance.common.process.service.CrossProcessServiceForPushService", process: ":pushservice", kind: "service", reason: "Cross-process pushservice IPC" },
     ComponentSpec { name: "com.xiaomi.push.service.XMPushService", process: ":pushservice", kind: "service", reason: "Xiaomi push service" },
@@ -42,8 +31,6 @@ pub const SLIM_COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec { name: "com.umeng.message.XiaomiIntentService", process: ":pushservice", kind: "service", reason: "Umeng Xiaomi bridge" },
     ComponentSpec { name: "com.umeng.message.UmengMessageIntentReceiverService", process: ":pushservice", kind: "service", reason: "Umeng receiver service" },
     ComponentSpec { name: "com.huawei.hms.support.api.push.service.HmsMsgService", process: ":pushservice", kind: "service", reason: "Huawei HMS push service" },
-
-    // :smp (25)
     ComponentSpec { name: "com.bytedance.push.alliance.partner.Provider1", process: ":smp", kind: "provider", reason: "Push alliance provider" },
     ComponentSpec { name: "com.bytedance.push.alliance.partner.Provider2", process: ":smp", kind: "provider", reason: "Push alliance provider" },
     ComponentSpec { name: "com.bytedance.push.alliance.partner.Provider3", process: ":smp", kind: "provider", reason: "Push alliance provider" },
@@ -65,8 +52,6 @@ pub const SLIM_COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec { name: "com.bytedance.push.settings.storage.SmpProcessSettingsProvider", process: ":smp", kind: "provider", reason: "SMP settings provider" },
     ComponentSpec { name: "com.vivo.push.sdk.service.CommandClientService", process: ":smp", kind: "service", reason: "vivo SMP push service" },
     ComponentSpec { name: "com.vivo.SmpVivoPushMessageReceiver", process: ":smp", kind: "receiver", reason: "vivo SMP push receiver" },
-
-    // <main> keepalive / widgets / vendor push (19)
     ComponentSpec { name: "com.bytedance.mira.am.KeepAlive", process: "<main>", kind: "service", reason: "Mira plugin keepalive" },
     ComponentSpec { name: "com.bytedance.mira.am.KeepAlive$InnerService", process: "<main>", kind: "service", reason: "Mira keepalive inner" },
     ComponentSpec { name: "com.dragon.read.appwidget.godbook.GodBookAppWidgetProvider", process: "<main>", kind: "receiver", reason: "Desktop widget (unused on Kindle)" },
@@ -89,56 +74,36 @@ pub const SLIM_COMPONENTS: &[ComponentSpec] = &[
     ComponentSpec { name: "com.vivo.push.sdk.service.MainCommandClientService", process: "<main>", kind: "service", reason: "vivo push service" },
     ComponentSpec { name: "com.vivo.VivoPushMessageReceiver", process: "<main>", kind: "receiver", reason: "vivo push receiver" },
 ];
-
 pub fn is_ui_critical_thread(pid: i32, tid: i32, comm: &str) -> bool {
-    if tid == pid {
-        return true;
-    }
-    comm == "RenderThread"
-        || comm == "UIThread"
-        || comm.starts_with("hwuiTask")
+    tid == pid || comm == "RenderThread" || comm == "UIThread" || comm.starts_with("hwuiTask")
 }
-
 pub fn is_noise_thread(comm: &str) -> bool {
-    let lower = comm.to_ascii_lowercase();
-    const NOISE_PATTERNS: &[&str] = &[
-        "apm", "npth", "upload", "report", "metrics", "tracker",
-        "umeng", "accs", "agoo", "mipush", "hms", "luckydog",
-        "pangle", "csj", "tinker", "gecko", "push_", "log_",
+    const PATS: &[&[u8]] = &[
+        b"apm", b"npth", b"upload", b"report", b"metrics", b"tracker",
+        b"umeng", b"accs", b"agoo", b"mipush", b"hms", b"luckydog",
+        b"pangle", b"csj", b"tinker", b"gecko", b"push_", b"log_",
     ];
-    NOISE_PATTERNS.iter().any(|pat| lower.contains(pat))
+    let h = comm.as_bytes();
+    PATS.iter().any(|p| h.len() >= p.len() && h.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p)))
 }
-
 pub fn is_parasite_subprocess(cmdline: &str) -> bool {
-    let Some(suffix) = cmdline.strip_prefix("com.dragon.read:") else {
-        return false;
-    };
-    const PARASITE_PREFIXES: &[&str] = &[
-        "push",
-        "pushservice",
-        "smp",
-        "miniapp",
-        "minigame",
-        "uploadLogProcess",
-        "apm_memory_upload",
-        "widgetProvider",
-        "mist",
-        "depths",
-    ];
-    PARASITE_PREFIXES.iter().any(|p| suffix.starts_with(p))
+    const P: &[&str] = &["push", "pushservice", "smp", "miniapp", "minigame", "uploadLogProcess", "apm_memory_upload", "widgetProvider", "mist", "depths"];
+    cmdline.strip_prefix("com.dragon.read:").is_some_and(|s| P.iter().any(|p| s.starts_with(p)))
 }
-
 pub fn emit_appslim_block() -> String {
-    let mut out = String::new();
-    out.push_str("# ---- 番茄免费小说 5.6.3.32（56332）----\n");
-    out.push_str("# 9 DEX / 68.2 MB：停用 :push / :pushservice / :smp 与主进程小部件、厂商推送、Mira 保活（共 62 项），\n");
-    out.push_str("# 保留主进程 ContentProvider、:downloader、:sandboxed_process* 与 :privileged_process*，确保书城、阅读与登录正常。\n");
-    out.push_str("com.dragon.read 56332 @default=on\n");
-    for spec in SLIM_COMPONENTS {
-        out.push_str(&format!(
-            "com.dragon.read 56332 {}    # {} ({})\n",
-            spec.name, spec.process, spec.reason
-        ));
+    use std::fmt::Write;
+    let mut out = String::from(concat!(
+        "# ---- 番茄免费小说 5.6.3.32（56332）----
+",
+        "# 9 DEX / 68.2 MB：停用 :push / :pushservice / :smp 与主进程小部件、厂商推送、Mira 保活（共 62 项），
+",
+        "# 保留主进程 ContentProvider、:downloader、:sandboxed_process* 与 :privileged_process*，确保书城、阅读与登录正常。
+",
+        "com.dragon.read 56332 @default=on
+"
+    ));
+    for s in SLIM_COMPONENTS {
+        let _ = writeln!(out, "com.dragon.read 56332 {}    # {} ({})", s.name, s.process, s.reason);
     }
     out
 }

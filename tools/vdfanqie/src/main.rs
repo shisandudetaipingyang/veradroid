@@ -1,188 +1,63 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `vdfanqie` — VeraDroid Rust zero-jank & appslim adaptation tool for 番茄免费小说 5.6.3.32.
-
-mod axml;
-mod guard;
-mod manifest;
-mod procfs;
-mod sys;
-
-use std::env;
-use std::path::{Path, PathBuf};
-use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
-
-use guard::{GuardConfig, GuardState};
-use manifest::{
-    emit_appslim_block, is_parasite_subprocess, DISPLAY_PROFILE, PACKAGE, SLIM_COMPONENTS,
-    TARGET_VERSION_CODE, TARGET_VERSION_NAME,
-};
-use procfs::{read_mem_snapshot, scan_android_procs};
-use sys::{mono_ms, LinuxOps};
-
+use std::{env, path::{Path, PathBuf}, process, sync::atomic::{AtomicBool, Ordering}, thread, time::Duration};
+use vdfanqie::{axml, guard::{GuardConfig, GuardState}, manifest::{emit_appslim_block, is_parasite_subprocess, DISPLAY_PROFILE, PACKAGE, SLIM_COMPONENTS, TARGET_VERSION_CODE, TARGET_VERSION_NAME}, procfs::{read_mem_snapshot, scan_android_procs}, sys::{mono_ms, LinuxOps}};
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-extern "C" fn handle_sig(_sig: i32) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-}
-
-fn install_signal_handlers() {
-    const SIGINT: i32 = 2;
-    const SIGTERM: i32 = 15;
-    unsafe {
-        signal(SIGINT, handle_sig);
-        signal(SIGTERM, handle_sig);
-    }
-}
-
+extern "C" fn handle_sig(_: i32) { STOP_REQUESTED.store(true, Ordering::SeqCst); }
+extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
 fn usage() {
-    eprintln!(
-        "vdfanqie - VeraDroid Rust adaptation engine for {} {} ({})\n\
-         Usage:\n  \
-           vdfanqie inspect-apk <apk_path>\n  \
-           vdfanqie emit-appslim\n  \
-           vdfanqie guard [-w <work_dir>] [--proc-root <dir>] [--tick-ms <ms>] [--once]\n  \
-           vdfanqie status [-w <work_dir>] [--proc-root <dir>]\n  \
-           vdfanqie shim-info",
-        PACKAGE, TARGET_VERSION_NAME, TARGET_VERSION_CODE
-    );
+    eprintln!("vdfanqie - VeraDroid Rust adaptation engine for {PACKAGE} {TARGET_VERSION_NAME} ({TARGET_VERSION_CODE})\nUsage:\n  vdfanqie inspect-apk <apk_path>\n  vdfanqie emit-appslim\n  vdfanqie guard [-w <work_dir>] [--proc-root <dir>] [--tick-ms <ms>] [--once]\n  vdfanqie status [-w <work_dir>] [--proc-root <dir>]\n  vdfanqie shim-info");
 }
-
 fn cmd_inspect_apk(apk_path: &Path) -> i32 {
     match axml::inspect_apk(apk_path) {
-        Ok(rep) => {
-            println!("package:      {}", rep.package);
-            println!("versionCode:  {}", rep.version_code);
-            println!("versionName:  {}", rep.version_name);
-            println!(
-                "dex:          {} files ({:.1} MB)",
-                rep.dex_count,
-                rep.dex_bytes as f64 / (1024.0 * 1024.0)
-            );
-            println!("components:   {} total", rep.components.len());
-            println!("display_prof: {}", DISPLAY_PROFILE);
-
-            let mut missing = Vec::new();
-            for spec in SLIM_COMPONENTS {
-                if !rep.components.iter().any(|c| c.name == spec.name) {
-                    missing.push(spec.name);
-                }
-            }
-            println!(
-                "slim_cov:     {}/{} matched",
-                SLIM_COMPONENTS.len() - missing.len(),
-                SLIM_COMPONENTS.len()
-            );
-            if !missing.is_empty() {
-                for m in &missing {
-                    eprintln!("MISSING_COMPONENT: {m}");
-                }
-                return 2;
-            }
-            0
+        Ok(r) => {
+            println!("package:      {}\nversionCode:  {}\nversionName:  {}\ndex:          {} files ({:.1} MB)\ncomponents:   {} total\ndisplay_prof: {DISPLAY_PROFILE}",
+                r.package, r.version_code, r.version_name, r.dex_count, r.dex_bytes as f64 / 1048576.0, r.components.len());
+            let missing: Vec<_> = SLIM_COMPONENTS.iter().filter(|s| !r.components.iter().any(|c| c.name == s.name)).map(|s| s.name).collect();
+            println!("slim_cov:     {}/{} matched", SLIM_COMPONENTS.len() - missing.len(), SLIM_COMPONENTS.len());
+            for m in &missing { eprintln!("MISSING_COMPONENT: {m}"); }
+            if missing.is_empty() { 0 } else { 2 }
         }
-        Err(e) => {
-            eprintln!("inspect-apk failed: {e}");
-            1
-        }
+        Err(e) => { eprintln!("inspect-apk failed: {e}"); 1 }
     }
 }
-
 fn cmd_status(cfg: &GuardConfig) -> i32 {
-    let mem = read_mem_snapshot(&cfg.proc_root);
-    let procs = scan_android_procs(&cfg.proc_root, false);
-    println!(
-        "mem: total={} kB avail={} kB swap_free={}/{} kB pgmajfault={}",
-        mem.mem_total_kb, mem.mem_available_kb, mem.swap_free_kb, mem.swap_total_kb, mem.pgmajfault
-    );
+    let (mem, procs) = (read_mem_snapshot(&cfg.proc_root), scan_android_procs(&cfg.proc_root, false));
+    println!("mem: total={} kB avail={} kB swap_free={}/{} kB pgmajfault={}", mem.mem_total_kb, mem.mem_available_kb, mem.swap_free_kb, mem.swap_total_kb, mem.pgmajfault);
     let mut found = 0usize;
     for p in procs.iter().filter(|p| p.cmdline.starts_with(PACKAGE)) {
         found += 1;
-        let kind = if p.cmdline == PACKAGE {
-            "main"
-        } else if is_parasite_subprocess(&p.cmdline) {
-            "parasite"
-        } else {
-            "subproc"
-        };
-        println!(
-            "  pid={} uid={} adj={} state={} rss={}kB kind={} cmd={}",
-            p.pid, p.uid, p.oom_score_adj, p.state, p.rss_kb, kind, p.cmdline
-        );
+        let kind = if p.cmdline == PACKAGE { "main" } else if is_parasite_subprocess(&p.cmdline) { "parasite" } else { "subproc" };
+        println!("  pid={} uid={} adj={} state={} rss={}kB kind={} cmd={}", p.pid, p.uid, p.oom_score_adj, p.state, p.rss_kb, kind, p.cmdline);
     }
-    if found == 0 {
-        println!("  (no running {} processes)", PACKAGE);
-    }
+    if found == 0 { println!("  (no running {PACKAGE} processes)"); }
     0
 }
-
 fn cmd_guard(cfg: &GuardConfig, once: bool) -> i32 {
-    install_signal_handlers();
-    let mut state = GuardState::new();
-    let mut ops = LinuxOps;
-
+    unsafe { signal(2, handle_sig); signal(15, handle_sig); }
+    let (mut state, mut ops) = (GuardState::new(), LinuxOps);
     loop {
-        let now = mono_ms();
-        let stats = state.tick(cfg, now, &mut ops);
+        let s = state.tick(cfg, mono_ms(), &mut ops);
         if once {
-            println!(
-                "tick: fg={} sprint={} avail={}kB pgmaj_d={} boosted={} frozen={}",
-                stats.fanqie_fg,
-                stats.touch_sprint,
-                stats.mem_avail_kb,
-                stats.pgmajfault_delta,
-                stats.boosted_count,
-                stats.frozen_count
-            );
-            state.shutdown(&mut ops);
-            break;
+            println!("tick: fg={} sprint={} avail={}kB pgmaj_d={} boosted={} frozen={}", s.fanqie_fg, s.touch_sprint, s.mem_avail_kb, s.pgmajfault_delta, s.boosted_count, s.frozen_count);
+            state.shutdown(&mut ops); break;
         }
-        if STOP_REQUESTED.load(Ordering::SeqCst) {
-            state.shutdown(&mut ops);
-            break;
-        }
+        if STOP_REQUESTED.load(Ordering::SeqCst) { state.shutdown(&mut ops); break; }
         thread::sleep(Duration::from_millis(cfg.tick_ms));
-        if STOP_REQUESTED.load(Ordering::SeqCst) {
-            state.shutdown(&mut ops);
-            break;
-        }
+        if STOP_REQUESTED.load(Ordering::SeqCst) { state.shutdown(&mut ops); break; }
     }
     0
 }
-
 fn parse_common_flags(args: &[String]) -> Result<(GuardConfig, bool), String> {
     let mut cfg = GuardConfig::default();
     if let Ok(csv) = env::var("VDMEMD_EXCLUDE") {
-        for item in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            cfg.excludes.insert(item.to_string());
-        }
+        cfg.excludes.extend(csv.split(",").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
     }
-    let mut once = false;
-    let mut i = 0;
+    let (mut once, mut i) = (false, 0);
     while i < args.len() {
         match args[i].as_str() {
-            "-w" | "--work-dir" => {
-                i += 1;
-                cfg.work_dir = PathBuf::from(args.get(i).ok_or("missing value for -w")?);
-            }
-            "--proc-root" => {
-                i += 1;
-                cfg.proc_root = PathBuf::from(args.get(i).ok_or("missing value for --proc-root")?);
-            }
-            "--tick-ms" => {
-                i += 1;
-                cfg.tick_ms = args
-                    .get(i)
-                    .ok_or("missing value for --tick-ms")?
-                    .parse::<u64>()
-                    .map_err(|_| "invalid --tick-ms")?;
-            }
+            "-w" | "--work-dir" => { i += 1; cfg.work_dir = PathBuf::from(args.get(i).ok_or("missing value for -w")?); }
+            "--proc-root" => { i += 1; cfg.proc_root = PathBuf::from(args.get(i).ok_or("missing value for --proc-root")?); }
+            "--tick-ms" => { i += 1; cfg.tick_ms = args.get(i).ok_or("missing value for --tick-ms")?.parse().map_err(|_| "invalid --tick-ms")?; }
             "--once" => once = true,
             other => return Err(format!("unknown flag: {other}")),
         }
@@ -190,55 +65,20 @@ fn parse_common_flags(args: &[String]) -> Result<(GuardConfig, bool), String> {
     }
     Ok((cfg, once))
 }
-
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let Some(sub) = args.get(1).map(String::as_str) else {
-        usage();
-        process::exit(1);
-    };
-
-    let code = match sub {
-        "inspect-apk" => {
-            let Some(p) = args.get(2) else {
-                usage();
-                process::exit(1);
-            };
-            cmd_inspect_apk(Path::new(p))
-        }
-        "shim-info" => {
+    let code = match args.get(1).map(String::as_str) {
+        Some("inspect-apk") => args.get(2).map_or_else(|| { usage(); 1 }, |p| cmd_inspect_apk(Path::new(p))),
+        Some("shim-info") => {
             println!("libvdfanqie_shim.so: setpriority clamp + Skia 8MB/16384 + selective fastio + {} blocked telemetry domains", vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS.len());
-            for d in vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS {
-                println!("  block: {d}");
-            }
+            for d in vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS { println!("  block: {d}"); }
             0
         }
-        "emit-appslim" => {
-            print!("{}", emit_appslim_block());
-            0
-        }
-        "status" => match parse_common_flags(&args[2..]) {
-            Ok((cfg, _)) => cmd_status(&cfg),
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        },
-        "guard" => match parse_common_flags(&args[2..]) {
-            Ok((cfg, once)) => cmd_guard(&cfg, once),
-            Err(e) => {
-                eprintln!("{e}");
-                1
-            }
-        },
-        "-h" | "--help" => {
-            usage();
-            0
-        }
-        _ => {
-            usage();
-            1
-        }
+        Some("emit-appslim") => { print!("{}", emit_appslim_block()); 0 }
+        Some("status") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("{e}"); 1 }, |(c, _)| cmd_status(&c)),
+        Some("guard") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("{e}"); 1 }, |(c, o)| cmd_guard(&c, o)),
+        Some("-h" | "--help") => { usage(); 0 }
+        _ => { usage(); 1 }
     };
     process::exit(code);
 }
@@ -246,6 +86,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vdfanqie::manifest;
     use std::collections::HashSet;
 
     #[test]
