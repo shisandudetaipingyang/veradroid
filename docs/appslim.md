@@ -92,3 +92,13 @@ KOReader、Moon+ Reader Pro、EinkBro、Readrops、Feeder、Material Files、Mar
 > 新版在 512 MB 的机型上默认把番茄和晋江的这些**组件**停掉（和在手机设置里“停用组件”一样），APK 本身不改，书城和阅读照常用；代价是收不到番茄的推送通知。
 > 1 GB 机型默认不动，想要可以在桌面长按应用 → 应用优化 → 后台瘦身 → 开（豆瓣阅读、多看、欧路词典也有这一项，默认关）。
 > 觉得哪里不对：同一个地方选“关（恢复原样）”，马上恢复。番茄更新后会按新版本重新核对，新版本里没有的组件自动跳过。
+
+### 墨墨背单词（`com.maimemo.android.momo` 5.6.15 / 913）
+
+- **症状**：在慢机（如 PW4 模拟器单核 480 MB）冷启动进入登录页后，`:pushcore` 发布 `cn.jpush.android.service.DataProvider` 超过 AMS 10 秒上限，导致 `:pushcore` 与依赖它的主进程一起被杀。
+- **处理**：停用极光推送相关 provider / service（5 个组件），不改 APK（带 SecNeo 完整性校验）。隐私协议、协议勾选、账号登录页及 VeraIME 键盘均正常。
+
+### 不背单词 / LangEasy（`cn.com.langeasy.LangEasyLexis` 5.11.10 / 377）
+
+- **症状**：友盟推送 provider / service 声明在主进程，慢机冷启动易拖过 AMS provider 10 秒上限。
+- **处理**：停用友盟推送 7 个组件，不改 APK（带爱加密壳），游客登录与词书列表加载正常。
