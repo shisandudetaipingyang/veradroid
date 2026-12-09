@@ -102,3 +102,12 @@ KOReader、Moon+ Reader Pro、EinkBro、Readrops、Feeder、Material Files、Mar
 
 - **症状**：友盟推送 provider / service 声明在主进程，慢机冷启动易拖过 AMS provider 10 秒上限。
 - **处理**：停用友盟推送 7 个组件，不改 APK（带爱加密壳），游客登录与词书列表加载正常。
+
+### 番茄免费小说 5.6.3.32（`com.dragon.read` / `56332`）与 Rust 防卡顿守护进程（`vdfanqie`）
+
+- **版本特征**：9 个 DEX（共 68.2 MB），包含 `:push`、`:pushservice`、`:smp` 等后台推送与保活进程。
+- **组件瘦身**：在 `appslim.conf` 中针对 `versionCode 56332` 配置 `@default=on`（512 MB 与 1 GB 机型均默认开启），停用 62 个非核心后台/推送/桌面小部件/Mira 保活组件，保留主进程 `ContentProvider`、`:downloader`、`:sandboxed_process*` 与 `:privileged_process*`，确保书城、阅读、登录与内嵌网页正常。
+- **Rust 防卡顿守护进程（`tools/vdfanqie`）**：零外部依赖 Rust 编写，提供 `inspect-apk`、`emit-appslim`、`status`、`guard` 子命令。运行时以 250 ms 周期直读 `/proc`：
+  1. 番茄在前台时提升主线程、`RenderThread`、`hwuiTask*`、`UIThread` 调度与 I/O 优先级（翻页触摸冲刺期 600 ms 内提升至 `nice -10`），并将内部 APM/埋点/推送噪声线程降级为 `SCHED_IDLE` + `IOPRIO_CLASS_IDLE`。
+  2. 遏制 `com.dragon.read:{push,pushservice,smp,miniapp*,minigame*,...}` 寄生子进程，击杀超限（默认 3 次）后自动转 `SIGSTOP` 冻结，避免 `START_STICKY` 反复拉起消耗 CPU。
+  3. 三级内存与换页抖动保护：在低内存或 `pgmajfault` 飙升时冻结缓存后台三方应用、紧急换页死锁时精准终止单个高 `oom_score_adj` 后台进程，退出时自动 `SIGCONT` 解冻并恢复所有线程优先级。

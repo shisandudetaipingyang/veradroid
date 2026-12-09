@@ -22,3 +22,6 @@ kpm/veradroid-ssh_*.kpkg
 diagnostics/ssh/VeraDroid-SSH.zip
 my-public-keys.txt
 device_host_key*
+
+# Rust build artifacts
+tools/vdfanqie/target/

@@ -327,6 +327,16 @@ helpers_supervise() {
             host_oom_protect
         fi
     fi
+    if [ "${VDFANQIE:-1}" != 0 ] && [ -x "$VD/bin/vdfanqie" ] && [ -f $W/vdfanqie.pid ] && ! alive $W/vdfanqie.pid && [ ! -f $W/frozen ] && [ ! -f $W/restarting ]; then
+        n=$(cat $W/vdfanqie.restarts 2>/dev/null || echo 0)
+        if [ "$n" -lt 5 ]; then
+            echo $((n + 1)) > $W/vdfanqie.restarts
+            t "vdfanqie (pid $(cat $W/vdfanqie.pid)) gone, restarting ($((n + 1))/5)"
+            ( cd / && exec env VDMEMD_EXCLUDE="${VDMEMD_EXCLUDE:-}" "$VD/bin/vdfanqie" guard -w "$W" ) </dev/null >>$W/vdfanqie.log 2>&1 &
+            echo $! > "$W/vdfanqie.pid"
+            host_oom_protect
+        fi
+    fi
 }
 
 # 看门狗自己的看守（社区报告：watchdog.pid 只写不读）。看门狗没了（OOM、崩溃、被误杀），命令监听、显示桥 / 触摸前端的重启、
@@ -390,7 +400,7 @@ bat_poke_tick() {
 # 启动 / 解冻时（start_helpers）和看门狗每一轮各做一次：它们会被看门狗重启、换 pid。HOST_OOM_ADJ= 空 关掉。
 host_oom_protect() {
     [ -n "${HOST_OOM_ADJ--800}" ] || return 0
-    for ho_n in cmd watchdog guard sleep input epd slirp vdkaf shutw bt usb vdmemd; do
+    for ho_n in cmd watchdog guard sleep input epd slirp vdkaf shutw bt usb vdmemd vdfanqie; do
         [ -r $W/$ho_n.pid ] || continue
         ho_p=; read -r ho_p < $W/$ho_n.pid 2>/dev/null || true
         case "$ho_p" in ''|*[!0-9]*) continue ;; esac

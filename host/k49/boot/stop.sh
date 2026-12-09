@@ -73,6 +73,13 @@ if [ -n "$_vmp" ] && kill -0 "$_vmp" 2>/dev/null; then
     kill -9 "$_vmp" 2>/dev/null
 fi
 rm -f $W/vdmemd.pid $W/vdmemd.log
+_vfp=$(cat $W/vdfanqie.pid 2>/dev/null)
+if [ -n "$_vfp" ] && kill -0 "$_vfp" 2>/dev/null; then
+    kill -TERM "$_vfp" 2>/dev/null
+    _vi=0; while kill -0 "$_vfp" 2>/dev/null && [ $_vi -lt 10 ]; do usleep 100000; _vi=$((_vi + 1)); done
+    kill -9 "$_vfp" 2>/dev/null
+fi
+rm -f $W/vdfanqie.pid $W/vdfanqie.log
 [ -d $FZ ] && android_thaw 2>/dev/null          # 冻着的进程收不到 SIGKILL
 type bg_thaw_all >/dev/null 2>&1 && bg_thaw_all 2>/dev/null
 type net_resume >/dev/null 2>&1 && net_resume     # 冻结时停下的 slirp4netns（freeze.sh）：停着收不到 SIGTERM

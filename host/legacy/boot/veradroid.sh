@@ -172,6 +172,13 @@ start_helpers() {
             echo $! > "$W/vdmemd.pid"
         fi
     fi
+    if [ "${VDFANQIE:-1}" != 0 ] && [ -x "$VD/bin/vdfanqie" ]; then
+        _vfp=$(cat "$W/vdfanqie.pid" 2>/dev/null)
+        if ! { [ -n "$_vfp" ] && kill -0 "$_vfp" 2>/dev/null; }; then
+            ( cd / && exec env VDMEMD_EXCLUDE="${VDMEMD_EXCLUDE:-}" "$VD/bin/vdfanqie" guard -w "$W" ) </dev/null >>$W/vdfanqie.log 2>&1 &
+            echo $! > "$W/vdfanqie.pid"
+        fi
+    fi
     # 关机钩子：Kindle 关机 / 重启时先停 Android、卸载系统盘，否则 /mnt/base-us 卸不掉（EBUSY），用户存储会脏。
     # 冻结期间也要留着（do_exit 不杀它）。cwd 设成 /、输出写 tmpfs：自己绝不能占着 /mnt/base-us 或系统盘。
     swp=$(cat $W/shutw.pid 2>/dev/null)   # busybox: kill -0 "" 也返回 0，空 pid 要单独判断
