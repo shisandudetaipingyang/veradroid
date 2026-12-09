@@ -210,7 +210,7 @@ fn prop_parasite_kill_cap_transitions_to_sigstop() {
         let max_kills = rng.i32_range(1, 5) as u32;
         let sfx = suffixes[rng.usize_below(suffixes.len())];
         let cmd = format!("{PACKAGE}{sfx}");
-        let adj = if sfx == ":miniapp0" { 900 } else { rng.i32_range(0, 950) };
+        let adj = rng.i32_range(900, 1000);
         let pid = 20000 + (i as i32);
         write_proc(&proc_root, pid, 10123, &cmd, adj, 'S', 20_000, &[]);
 
@@ -234,6 +234,13 @@ fn prop_parasite_kill_cap_transitions_to_sigstop() {
         ops.signals.clear();
         st.shutdown(&mut ops);
         assert_eq!(ops.signals, vec![(pid, SIGCONT)]);
+
+        // Perceptible/fg-service parasite (adj < 900) must NEVER be killed or stopped
+        let low_adj = rng.i32_range(0, 899);
+        write_proc(&cfg.proc_root, pid + 1, 10123, &cmd, low_adj, 'S', 20_000, &[]);
+        ops.signals.clear();
+        st.tick(&cfg, 10_000, &mut ops);
+        assert!(!ops.signals.iter().any(|&(p, _)| p == pid + 1), "adj < 900 parasite {cmd} ({low_adj}) was signaled");
     }
 }
 
@@ -356,6 +363,11 @@ fn prop_domain_suffix_boundary() {
         "api.fqnovel.com",
         "p3-novel.byteimg.com",
         "fanqienovel.com",
+        "frontier.snssdk.com",
+        "ichannel.snssdk.com",
+        "mon.snssdk.com",
+        "monsetting.toutiao.com",
+        "mcs.snssdk.com",
     ];
 
     let randomize_case = |s: &str, r: &mut Xorshift64| -> String {
@@ -594,4 +606,107 @@ fn prop_android_prefix_boundary_and_compact_hints_liveness() {
     st.tick(&cfg, 1_000, &mut ops);
     st.tick(&cfg, 7_000, &mut ops);
     assert!(st.compact_hints >= 1, "compact_hints should increment after >=5s fg");
+}
+
+#[test]
+fn prop_binary_kfb_touch_ts_sprint_window() {
+    let tmp = TempDir::new("kfb_touch");
+    let proc_root = tmp.0.join("proc");
+    let work_dir = tmp.0.join("work");
+    fs::create_dir_all(&proc_root).unwrap();
+    fs::create_dir_all(work_dir.join("kfb")).unwrap();
+    write_mem(&proc_root, 120_000, 10);
+    write_proc(
+        &proc_root,
+        1000,
+        10123,
+        PACKAGE,
+        0,
+        'R',
+        150_000,
+        &[(1000, PACKAGE, 0), (1001, "RenderThread", 0)],
+    );
+
+    let cfg = GuardConfig {
+        proc_root,
+        work_dir: work_dir.clone(),
+        ..Default::default()
+    };
+    let mut rng = Xorshift64::new(0xcccc_dddd_eeee_ffff);
+    let touch_path = work_dir.join("kfb/touch_ts");
+
+    for i in 0..1_000 {
+        let now_ms = 100_000i64 + ((rng.next() % 1_000_000) as i64);
+        let mode = i % 3;
+        let (ts, expect_sprint): (u64, bool) = match mode {
+            0 => {
+                // Within 600ms sprint window: now_ms - ts <= 600
+                let delta = (rng.next() % 601) as i64;
+                ((now_ms - delta) as u64, true)
+            }
+            1 => {
+                // Expired: now_ms - ts > 600
+                let delta = 601 + (rng.next() % 10_000) as i64;
+                ((now_ms - delta) as u64, false)
+            }
+            _ => {
+                // Future timestamp: ts > now_ms
+                let delta = 1 + (rng.next() % 10_000) as i64;
+                ((now_ms + delta) as u64, false)
+            }
+        };
+        fs::write(&touch_path, ts.to_le_bytes()).unwrap();
+        let mut st = GuardState::new();
+        let mut ops = MockOps::default();
+        let stats = st.tick(&cfg, now_ms, &mut ops);
+        assert_eq!(stats.touch_sprint, expect_sprint, "case {i}: mode={mode}, now={now_ms}, ts={ts}");
+        let expected_nice = if expect_sprint { -10 } else { -8 };
+        assert!(ops.nice_calls.contains(&(1000, expected_nice)));
+        assert!(ops.nice_calls.contains(&(1001, expected_nice)));
+    }
+}
+
+#[test]
+fn prop_vdmemd_coexistence_skips_3rd_party_freeze_and_kill() {
+    let tmp = TempDir::new("vdmemd_coex");
+    let mut rng = Xorshift64::new(0xdddd_eeee_ffff_1111);
+
+    for i in 0..1_000 {
+        let case_dir = tmp.0.join(format!("c{i}"));
+        let proc_root = case_dir.join("proc");
+        let work_dir = case_dir.join("work");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+
+        let vdmemd_pid = 8000 + (i as i32);
+        // Live vdmemd process in proc_root + pidfile in work_dir
+        fs::create_dir_all(proc_root.join(vdmemd_pid.to_string())).unwrap();
+        fs::write(work_dir.join("vdmemd.pid"), format!("{vdmemd_pid}
+")).unwrap();
+
+        // Emergency memory + pgmajfault spike
+        write_mem(&proc_root, 10_000, 100);
+        write_proc(&proc_root, 1000, 10123, PACKAGE, 0, 'R', 150_000, &[]);
+        let third_party_pid = 9000 + (i as i32);
+        let adj = rng.i32_range(500, 1000);
+        write_proc(&proc_root, third_party_pid, 10200, "com.other.thirdparty", adj, 'S', 80_000, &[]);
+
+        let cfg = GuardConfig {
+            proc_root: proc_root.clone(),
+            work_dir,
+            ..Default::default()
+        };
+        let mut st = GuardState::new();
+        let mut ops = MockOps::default();
+
+        st.tick(&cfg, 1000, &mut ops);
+        write_mem(&proc_root, 10_000, 300); // pgmajfault spike
+        st.tick(&cfg, 1250, &mut ops);
+
+        assert!(
+            !ops.signals.iter().any(|&(p, s)| p == third_party_pid && (s == SIGSTOP || s == SIGKILL)),
+            "case {i}: 3rd-party pkg signaled while vdmemd alive: {:?}",
+            ops.signals
+        );
+    }
 }

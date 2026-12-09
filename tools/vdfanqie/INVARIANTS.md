@@ -47,7 +47,7 @@ Scope: `tools/vdfanqie/src/*`, `tools/vdfanqie/shim/src/lib.rs`, `host/*/boot/ap
 ## 4. Parasite Kill-Cap -> `SIGSTOP` & Shutdown Liveness (`src/guard.rs`)
 
 - **I4.1 (Kill-Cap Transition to `SIGSTOP`)**:
-  For `com.dragon.read:*` parasites (`:push`, `:smp`, or `oom_score_adj >= 900`), `GuardState::tick` issues at most `cfg.parasite_max_kills` `SIGKILL`s per `cmdline`. Once `kills >= cfg.parasite_max_kills`, it transitions to `SIGSTOP` (skipping if `p.state == 'T'` or `frozen_pids.contains(&p.pid)`), preventing `START_STICKY` respawn loops.
+  For `com.dragon.read:*` parasites with `oom_score_adj >= 900` (never `< 900` perceptible/fg-service subprocesses), `GuardState::tick` issues at most `cfg.parasite_max_kills` `SIGKILL`s per `cmdline`. Once `kills >= cfg.parasite_max_kills`, it transitions to `SIGSTOP` (skipping if `p.state == 'T'` or `frozen_pids.contains(&p.pid)`), preventing `START_STICKY` respawn loops.
 - **I4.2 (`SIGCONT` Thaw & Nice Restoration Liveness)**:
   `GuardState::shutdown()` drains `frozen_pids` and sends `SIGCONT` to every frozen PID, and drains `boosted_threads` restoring `(SCHED_OTHER, orig_nice, IOPRIO_CLASS_BE:4)` for every boosted/demoted thread.
   On foregrounding/un-caching (`oom_score_adj < 900` or protected), non-parasite frozen PIDs are thawed via `SIGCONT` on the next `tick()`.
@@ -87,7 +87,7 @@ Scope: `tools/vdfanqie/src/*`, `tools/vdfanqie/shim/src/lib.rs`, `host/*/boot/ap
 
 - **I8.1 (Exact Suffix-Boundary Match)**:
   `is_blocked_telemetry_host(host)` trims trailing `.`, compares ASCII case-insensitively against `BLOCKED_TELEMETRY_DOMAINS`, and requires `h.len() == s.len() || h[h.len() - s.len() - 1] == b'.'`.
-  *Proof sketch*: Any sibling domain sharing a suffix without a dot separator (e.g. `notlog.snssdk.com` vs `log.snssdk.com`) has `b't' != b'.'` at the boundary byte and is never blocked. Reading, login, bookstore, and image CDN domains (`reading.snssdk.com`, `passport.snssdk.com`, `api.fqnovel.com`, `p3-novel.byteimg.com`, `fanqienovel.com`) are strictly preserved.
+  *Proof sketch*: Any sibling domain sharing a suffix without a dot separator (e.g. `notlog.snssdk.com` vs `log.snssdk.com`) has `b't' != b'.'` at the boundary byte and is never blocked. Reading, login, bookstore, long-poll/config, and image CDN domains (`reading.snssdk.com`, `passport.snssdk.com`, `api.fqnovel.com`, `p3-novel.byteimg.com`, `fanqienovel.com`, `frontier.snssdk.com`, `ichannel.snssdk.com`, `mon.snssdk.com`, `monsetting.toutiao.com`, `mcs.snssdk.com`) are strictly preserved alongside the 16 blocked telemetry domains.
 
 ---
 
@@ -107,3 +107,12 @@ Scope: `tools/vdfanqie/src/*`, `tools/vdfanqie/shim/src/lib.rs`, `host/*/boot/ap
   Hooked `setpriority`, `getaddrinfo`, `fsync`, `fdatasync`, and `syncfs` execute internal `procfs`/env/sysfs reads (`is_fanqie_proc`, `classify_thread_cached`, `fastio_should_skip`). On any fast-path return `0` or delegation to `RTLD_NEXT`, caller `errno` must be saved on entry and restored before returning (or before invoking `RTLD_NEXT`), except when the hook itself intentionally sets an error (`EBADF` on invalid fd, `EAI_NONAME` on blocked host).
 - **Counterexample Found in Baseline `shim/src/lib.rs` (Commit `a176717`)**:
   Baseline hooks did not save/restore `errno` around internal `fs::read` / `fs::read_link` calls, clobbering caller `errno` (e.g., to `ENOENT` when `/dev/kfb/fastio` is absent). *(Being fixed by `@shim-perf`.)*
+
+---
+
+## 11. Binary `kfb/touch_ts` Sprint Window & `vdmemd` Coexistence (`src/guard.rs`)
+
+- **I11.1 (Binary 8-Byte LE `kfb/touch_ts` Sprint Window)**:
+  `is_touch_sprint` reads `$W/kfb/touch_ts` as an 8-byte little-endian `u64` monotonic millisecond timestamp (matching `input/vinput.c`), falling back to text `touch_ts`/`last_input_ms` only when absent. Touch sprint (`nice = -10`) triggers iff `ts <= now_ms && now_ms.saturating_sub(ts) <= sprint_ms` (`600 ms`); expired (`> 600 ms`) or future (`ts > now_ms`) timestamps stay at `-8`.
+- **I11.2 (`vdmemd` Coexistence)**:
+  When `$W/vdmemd.pid` names a live `/proc/<pid>` in `proc_root`, `GuardState::tick` skips general 3rd-party background `SIGSTOP`/OOM-`SIGKILL` so `vdfanqie` and `vdmemd` never collide, while retaining `com.dragon.read` thread QoS and `com.dragon.read:*` (`adj >= 900`) parasite containment.

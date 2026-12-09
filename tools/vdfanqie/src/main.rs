@@ -90,11 +90,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    #[ignore = "requires local 5.6.3.32 APK"]
     fn test_real_56332_apk_matches_all_slim_components() {
-        let apk = Path::new("/mnt/e/web_downlod/upload37-com.dragon.read.56332.apk");
-        if !apk.exists() {
-            return;
-        }
+        let apk_path = env::var("VDFANQIE_TEST_APK")
+            .unwrap_or_else(|_| "/mnt/e/web_downlod/upload37-com.dragon.read.56332.apk".to_string());
+        let apk = Path::new(&apk_path);
+        assert!(apk.exists(), "missing 5.6.3.32 APK at {apk_path}");
         let rep = axml::inspect_apk(apk).expect("inspect real 5.6.3.32 APK");
         assert_eq!(rep.package, PACKAGE);
         assert_eq!(rep.version_code, TARGET_VERSION_CODE);

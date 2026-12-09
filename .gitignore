@@ -25,3 +25,4 @@ device_host_key*
 
 # Rust build artifacts
 tools/vdfanqie/target/
+tools/vdfanqie/dist/

@@ -13,11 +13,10 @@ const ENOSYS: c_int = 38;
 const RTLD_NEXT: *mut c_void = (-1isize) as *mut c_void;
 
 pub const BLOCKED_TELEMETRY_DOMAINS: &[&str] = &[
-    "log.snssdk.com", "log-lq.snssdk.com", "log-hl.snssdk.com", "mon.snssdk.com",
-    "monsetting.toutiao.com", "apmplus.volces.com", "mcs.snssdk.com", "toblog.ctobsnssdk.com",
-    "tobapplog.ctobsnssdk.com", "extlog.snssdk.com", "ulogs.umeng.com", "alog.umeng.com",
-    "plbslog.umeng.com", "pangolin-sdk-toutiao.com", "pglstatp-toutiao.com", "ad.toutiao.com",
-    "dm.toutiao.com", "frontier.snssdk.com", "ichannel.snssdk.com", "push.umeng.com", "xmpush.xiaomi.com",
+    "log.snssdk.com", "log-lq.snssdk.com", "log-hl.snssdk.com", "extlog.snssdk.com",
+    "toblog.ctobsnssdk.com", "tobapplog.ctobsnssdk.com", "apmplus.volces.com", "ulogs.umeng.com",
+    "alog.umeng.com", "plbslog.umeng.com", "push.umeng.com", "pangolin-sdk-toutiao.com",
+    "pglstatp-toutiao.com", "ad.toutiao.com", "dm.toutiao.com", "xmpush.xiaomi.com",
 ];
 
 static G_PROC_STATE: AtomicI32 = AtomicI32::new(0);
@@ -72,11 +71,11 @@ pub fn is_blocked_telemetry_host(host: &str) -> bool {
         b's' => &[b"apmplus.volces.com"],
         b'i' => &[b"xmpush.xiaomi.com"],
         b'g' => &[b"alog.umeng.com", b"push.umeng.com", b"ulogs.umeng.com", b"plbslog.umeng.com"],
-        b'o' => &[b"ad.toutiao.com", b"dm.toutiao.com", b"pglstatp-toutiao.com", b"monsetting.toutiao.com", b"pangolin-sdk-toutiao.com"],
+        b'o' => &[b"ad.toutiao.com", b"dm.toutiao.com", b"pglstatp-toutiao.com", b"pangolin-sdk-toutiao.com"],
         b'k' if h[n - 11] == b'.' => match h[n - 12].to_ascii_lowercase() {
             b'g' => &[b"log.snssdk.com", b"extlog.snssdk.com"],
-            b'n' => &[b"mon.snssdk.com"], b's' => &[b"mcs.snssdk.com"], b'q' => &[b"log-lq.snssdk.com"],
-            b'l' => &[b"log-hl.snssdk.com", b"ichannel.snssdk.com"], b'r' => &[b"frontier.snssdk.com"],
+            b'q' => &[b"log-lq.snssdk.com"],
+            b'l' => &[b"log-hl.snssdk.com"],
             _ => return false,
         },
         b'k' if h[n - 11].eq_ignore_ascii_case(&b'b') => &[b"toblog.ctobsnssdk.com", b"tobapplog.ctobsnssdk.com"],
@@ -247,6 +246,11 @@ mod tests {
         assert!(!is_blocked_telemetry_host("p3-novel.byteimg.com"));
         assert!(!is_blocked_telemetry_host("fanqienovel.com"));
         assert!(!is_blocked_telemetry_host("notlog.snssdk.com"));
+        assert!(!is_blocked_telemetry_host("frontier.snssdk.com"));
+        assert!(!is_blocked_telemetry_host("ichannel.snssdk.com"));
+        assert!(!is_blocked_telemetry_host("mon.snssdk.com"));
+        assert!(!is_blocked_telemetry_host("monsetting.toutiao.com"));
+        assert!(!is_blocked_telemetry_host("mcs.snssdk.com"));
     }
 
     #[test]

@@ -86,10 +86,17 @@ kfb_home_chown() {
 vdshim_prepare() {
     case "${KFB_FASTIO:-1}" in 0) rm -f $X/fastio ;; 2) echo 2 > $X/fastio ;; *) echo 1 > $X/fastio ;; esac   # 1 = selective (databases keep real fsync), 2 = all no-op, 0 = off
     vs_dst=$R/system/lib/libvdshim.so
-    [ -f "$VD/bin/libvdshim.so" ] && [ -f "$vs_dst" ] || return 0
-    cmp -s "$VD/bin/libvdshim.so" "$vs_dst" && return 0
-    cp "$VD/bin/libvdshim.so" "$vs_dst.new" && chmod 644 "$vs_dst.new" && mv -f "$vs_dst.new" "$vs_dst" &&
-        t "ashmem: libvdshim.so installed" || { rm -f "$vs_dst.new"; t "ashmem: libvdshim.so not installed, image copy kept"; }
+    if [ -f "$VD/bin/libvdshim.so" ] && [ -f "$vs_dst" ] && ! cmp -s "$VD/bin/libvdshim.so" "$vs_dst"; then
+        cp "$VD/bin/libvdshim.so" "$vs_dst.new" && chmod 644 "$vs_dst.new" && mv -f "$vs_dst.new" "$vs_dst" &&
+            t "ashmem: libvdshim.so installed" || { rm -f "$vs_dst.new"; t "ashmem: libvdshim.so not installed, image copy kept"; }
+    fi
+    fq_dst=$R/system/lib/libvdfanqie_shim.so
+    if [ -f "$VD/bin/libvdfanqie_shim.so" ] && [ -d "$R/system/lib" ]; then
+        if [ ! -f "$fq_dst" ] || ! cmp -s "$VD/bin/libvdfanqie_shim.so" "$fq_dst"; then
+            cp "$VD/bin/libvdfanqie_shim.so" "$fq_dst.new" && chmod 644 "$fq_dst.new" && mv -f "$fq_dst.new" "$fq_dst" &&
+                t "vdfanqie: libvdfanqie_shim.so installed" || { rm -f "$fq_dst.new"; t "vdfanqie: libvdfanqie_shim.so install failed"; }
+        fi
+    fi
     return 0
 }
 # 系统合成：hwcomposer.kindle.so 随宿主程序发（bin/），开机前装进系统的 /system/lib/hw；

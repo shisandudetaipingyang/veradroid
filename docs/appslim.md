@@ -106,11 +106,11 @@ KOReader、Moon+ Reader Pro、EinkBro、Readrops、Feeder、Material Files、Mar
 ### 番茄免费小说 5.6.3.32（`com.dragon.read` / `56332`）与 Rust 防卡顿守护进程（`vdfanqie`）
 
 - **版本特征**：9 个 DEX（共 68.2 MB），包含 `:push`、`:pushservice`、`:smp` 等后台推送与保活进程。
-- **组件瘦身**：在 `appslim.conf` 中针对 `versionCode 56332` 配置 `@default=on`（512 MB 与 1 GB 机型均默认开启），停用 62 个非核心后台/推送/桌面小部件/Mira 保活组件，保留主进程 `ContentProvider`、`:downloader`、`:sandboxed_process*` 与 `:privileged_process*`，确保书城、阅读、登录与内嵌网页正常。
+- **组件瘦身**：在 `appslim.conf` 中针对 `versionCode 56332` 显式配置 `@default=on`（覆盖 7.4.5 的 `@default=lowmem`，在 512 MB 与 1 GB 机型上均默认开启），停用 62 个非核心后台/推送/桌面小部件/Mira 保活组件，保留主进程 `ContentProvider`、`:downloader`、`:sandboxed_process*` 与 `:privileged_process*`，确保书城、阅读、登录与内嵌网页正常。
 - **Rust 防卡顿守护进程（`tools/vdfanqie`）**：零外部依赖 Rust 编写，提供 `inspect-apk`、`emit-appslim`、`status`、`guard` 子命令。运行时以 250 ms 周期直读 `/proc`：
-  1. 番茄在前台时提升主线程、`RenderThread`、`hwuiTask*`、`UIThread` 调度与 I/O 优先级（翻页触摸冲刺期 600 ms 内提升至 `nice -10`），并将内部 APM/埋点/推送噪声线程降级为 `SCHED_IDLE` + `IOPRIO_CLASS_IDLE`。
-  2. 遏制 `com.dragon.read:{push,pushservice,smp,miniapp*,minigame*,...}` 寄生子进程，击杀超限（默认 3 次）后自动转 `SIGSTOP` 冻结，避免 `START_STICKY` 反复拉起消耗 CPU。
-  3. 三级内存与换页抖动保护：在低内存或 `pgmajfault` 飙升时冻结缓存后台三方应用、紧急换页死锁时精准终止单个高 `oom_score_adj` 后台进程，退出时自动 `SIGCONT` 解冻并恢复所有线程优先级。
+  1. 番茄在前台时提升主线程、`RenderThread`、`hwuiTask*`、`UIThread` 调度与 I/O 优先级（直接读取 `$W/kfb/touch_ts` 8 字节小端 `u64` 单调毫秒，翻页触摸冲刺期 600 ms 内提升至 `nice -10`），并将内部 APM/埋点/推送噪声线程降级为 `SCHED_IDLE` + `IOPRIO_CLASS_IDLE`。
+  2. 遏制 `com.dragon.read:{push,pushservice,smp,miniapp*,minigame*,...}` 寄生子进程（仅对 `oom_score_adj >= 900` 缓存态子进程执行击杀/冻结，绝不误杀 `adj < 900` 感知/前台服务进程），击杀超限（默认 3 次）后自动转 `SIGSTOP` 冻结。
+  3. `vdmemd` 共存与三级内存保护：检测 `$W/vdmemd.pid` 及对应 `/proc/<pid>` 存活时，跳过全局三方后台 `SIGSTOP`/OOM 击杀以避免与 `vdmemd` 冲突（同时保持 `com.dragon.read` 线程 QoS、触摸冲刺与 `adj >= 900` 寄生子进程遏制）；`vdmemd` 未运行时启用三级内存与换页抖动保护，退出时自动 `SIGCONT` 解冻并恢复所有线程优先级。
 - **进程内 Rust `LD_PRELOAD` Shim（`tools/vdfanqie/shim` → `libvdfanqie_shim.so`）**：参考 VeraDroid Mini `vdshim_v4` 架构，以零外部依赖 Rust `cdylib` 注入 `com.dragon.read`：
   1. `setpriority()` 钳位 + 64 槽无锁原子 TID 缓存：阻止网络/解码线程池自降级（`nice > 0` 钳位回 `0`），同时将遥测/APM/推送/广告线程固定至 `nice 15/19`。
   2. `getaddrinfo()` O(1) 遥测/广告/推送域名拦截（直接返回 `EAI_NONAME`），严格放行书城、阅读、登录与图片 CDN 域名。

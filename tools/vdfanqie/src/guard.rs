@@ -57,6 +57,15 @@ pub fn is_protected_pkg(pkg: &str, excludes: &HashSet<String>) -> bool {
         || excludes.contains(base) || excludes.contains(pkg)
 }
 fn is_touch_sprint(work_dir: &Path, now_ms: i64, sprint_ms: i64) -> bool {
+    let kfb = work_dir.join("kfb/touch_ts");
+    if let Ok(bytes) = fs::read(&kfb) {
+        if let Some(arr) = bytes.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
+            if let Ok(ts) = i64::try_from(u64::from_le_bytes(arr)) {
+                return ts <= now_ms && now_ms.saturating_sub(ts) <= sprint_ms;
+            }
+        }
+        return false;
+    }
     for name in ["touch_ts", "last_input_ms"] {
         let p = work_dir.join(name);
         if let Ok(ts) = fs::read_to_string(&p).and_then(|s| s.trim().parse::<i64>().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
@@ -69,6 +78,12 @@ fn is_touch_sprint(work_dir: &Path, now_ms: i64, sprint_ms: i64) -> bool {
         }
     }
     false
+}
+
+fn is_vdmemd_active(work_dir: &Path, proc_root: &Path) -> bool {
+    fs::read_to_string(work_dir.join("vdmemd.pid")).ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .is_some_and(|pid| pid > 0 && proc_root.join(pid.to_string()).exists())
 }
 fn is_fanqie_foreground(work_dir: &Path, procs: &[ProcInfo]) -> bool {
     fs::read_to_string(work_dir.join("appprof.pkg")).is_ok_and(|s| s.trim() == PACKAGE)
@@ -117,8 +132,7 @@ impl GuardState {
             if self.demoted_parasites.insert(p.pid) {
                 ops.set_sched(p.pid, SCHED_IDLE); ops.set_ioprio(p.pid, IOPRIO_CLASS_IDLE, 0);
             }
-            let is_push = p.cmdline.starts_with("com.dragon.read:push") || p.cmdline.starts_with("com.dragon.read:smp");
-            if p.oom_score_adj >= 900 || is_push {
+            if p.oom_score_adj >= 900 {
                 let kills = self.parasite_kills.get(&p.cmdline).copied().unwrap_or(0);
                 if kills < cfg.parasite_max_kills {
                     if ops.send_signal(p.pid, SIGKILL) { self.parasite_kills.insert(p.cmdline.clone(), kills + 1); }
@@ -141,7 +155,8 @@ impl GuardState {
             self.last_compact_hint_ms = Some(now_ms);
             self.compact_hints += 1;
         }
-        if under_low || thrashing {
+        let vdmemd_active = is_vdmemd_active(&cfg.work_dir, &cfg.proc_root);
+        if !vdmemd_active && (under_low || thrashing) {
             for p in &procs {
                 if p.oom_score_adj >= 900 && p.state != 'T' && !is_protected_pkg(&p.cmdline, &cfg.excludes)
                     && !self.frozen_pids.contains(&p.pid) && ops.send_signal(p.pid, SIGSTOP) {
@@ -149,7 +164,7 @@ impl GuardState {
                 }
             }
         }
-        if under_emerg && thrashing {
+        if !vdmemd_active && under_emerg && thrashing {
             if let Some(v) = procs.iter().filter(|p| p.oom_score_adj >= 500 && !is_protected_pkg(&p.cmdline, &cfg.excludes))
                 .max_by_key(|p| (p.oom_score_adj, p.rss_kb)) {
                 ops.send_signal(v.pid, SIGKILL);
@@ -294,9 +309,10 @@ mod tests {
         assert!(ops.nice_calls.contains(&(1002, 15)));
         assert!(ops.sched_calls.contains(&(1002, SCHED_IDLE)));
 
-        // Trigger touch sprint
+        // Trigger touch sprint via real 8-byte binary kfb/touch_ts
         ops.nice_calls.clear();
-        fs::write(work_dir.join("touch_ts"), "10100").unwrap();
+        fs::create_dir_all(work_dir.join("kfb")).unwrap();
+        fs::write(work_dir.join("kfb/touch_ts"), &10_100u64.to_le_bytes()).unwrap();
         let stats2 = st.tick(&cfg, 10_250, &mut ops);
         assert!(stats2.touch_sprint);
         assert!(ops.nice_calls.contains(&(1000, -10)));
@@ -319,7 +335,8 @@ mod tests {
         fs::create_dir_all(&work_dir).unwrap();
 
         write_mem(&proc_root, 120_000, 100);
-        write_proc(&proc_root, 2000, 10123, "com.dragon.read:push", 200, 'S', 40_000, &[]);
+        write_proc(&proc_root, 2000, 10123, "com.dragon.read:push", 900, 'S', 40_000, &[]);
+        write_proc(&proc_root, 2001, 10123, "com.dragon.read:pushservice", 200, 'S', 30_000, &[]);
 
         let cfg = GuardConfig {
             proc_root: proc_root.clone(),
@@ -373,6 +390,32 @@ mod tests {
         write_mem(&proc_root, 18_000, 200);
         st.tick(&cfg, 1250, &mut ops);
         assert_eq!(ops.signals, vec![(3001, SIGKILL)]);
+    }
+
+    #[test]
+    fn test_vdmemd_coexistence_skips_3rd_party_freeze_and_kill() {
+        let tmp = TempDir::new("vdmemd");
+        let proc_root = tmp.0.join("proc");
+        let work_dir = tmp.0.join("work");
+        fs::create_dir_all(proc_root.join("999")).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(work_dir.join("vdmemd.pid"), "999\n").unwrap();
+
+        write_mem(&proc_root, 18_000, 100);
+        write_proc(&proc_root, 1000, 10123, "com.dragon.read", 0, 'R', 180_000, &[(1000, "com.dragon.read", 0)]);
+        write_proc(&proc_root, 2000, 10123, "com.dragon.read:push", 900, 'S', 40_000, &[]);
+        write_proc(&proc_root, 3001, 10124, "com.other.cached", 900, 'S', 60_000, &[]);
+
+        let cfg = GuardConfig { proc_root: proc_root.clone(), work_dir, ..Default::default() };
+        let mut st = GuardState::new();
+        let mut ops = MockOps::default();
+
+        st.tick(&cfg, 1000, &mut ops);
+        write_mem(&proc_root, 18_000, 200);
+        ops.signals.clear();
+        st.tick(&cfg, 1250, &mut ops);
+        assert_eq!(ops.signals, vec![(2000, SIGKILL)]);
+        assert!(ops.nice_calls.contains(&(1000, -8)));
     }
 
     #[test]
