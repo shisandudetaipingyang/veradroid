@@ -315,19 +315,7 @@ aot_fetch_pkg() { # pkg
         esac
     fi
 
-    _af_boot_sha=$(sha256sum "$_af_boot" 2>/dev/null | awk '{print tolower($1); exit}')
-    _af_apk_sha=$(sha256sum "$_af_app/base.apk" 2>/dev/null | awk '{print tolower($1); exit}')
-    [ -n "$_af_boot_sha" ] && [ -n "$_af_apk_sha" ] || return 1
-
-    # Negative cache for this exact (apk_sha, boot_sha) pair so unmatched apps don't re-hit the network
-    _af_miss="$W/aot.miss.$_af_pkg"
-    if [ -r "$_af_miss" ]; then
-        _af_mval=""
-        read -r _af_mval < "$_af_miss" 2>/dev/null || true
-        [ "$_af_mval" = "${_af_apk_sha}:${_af_boot_sha}" ] && return 1
-    fi
-
-    # Fetch /static/aot-index.json (cached up to 300s in $W/aot-index.json)
+    # Fetch /static/aot-index.json (cached up to 300s in $W/aot-index.json) BEFORE hashing 100MB+ APKs
     _af_idx="$W/aot-index.json"
     _af_need_idx=1
     if [ -s "$_af_idx" ]; then
@@ -353,6 +341,21 @@ aot_fetch_pkg() { # pkg
             rm -f "$_af_idx_tmp"
             [ -s "$_af_idx" ] || return 1
         fi
+    fi
+
+    # Zero-hash fast-path: if pkg is not in aot-index.json at all, skip hashing base.apk/boot.art
+    grep -q "\"pkg\"[[:space:]]*:[[:space:]]*\"$_af_pkg\"" "$_af_idx" 2>/dev/null || return 1
+
+    _af_boot_sha=$(sha256sum "$_af_boot" 2>/dev/null | awk '{print tolower($1); exit}')
+    _af_apk_sha=$(sha256sum "$_af_app/base.apk" 2>/dev/null | awk '{print tolower($1); exit}')
+    [ -n "$_af_boot_sha" ] && [ -n "$_af_apk_sha" ] || return 1
+
+    # Negative cache for this exact (apk_sha, boot_sha) pair so unmatched apps don't re-hit parsing/network
+    _af_miss="$W/aot.miss.$_af_pkg"
+    if [ -r "$_af_miss" ]; then
+        _af_mval=""
+        read -r _af_mval < "$_af_miss" 2>/dev/null || true
+        [ "$_af_mval" = "${_af_apk_sha}:${_af_boot_sha}" ] && return 1
     fi
 
     # Parse matching entry from aot-index.json (pure awk, zero jq/python dependency)
