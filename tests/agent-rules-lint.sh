@@ -37,4 +37,11 @@ fi
 # 5. Zero-warning Rust workspace test suite
 RUSTFLAGS="-D warnings" cargo test --workspace --manifest-path tools/vdfanqie/Cargo.toml >/dev/null
 
+# 6. Zero external crates in tools/vdfanqie (only local path dep `vdfanqie-shim` allowed)
+if awk '/^\[dependencies\]/{f=1;next} /^\[/{f=0} f && /^[A-Za-z0-9_-]+ *=/ && $0 !~ /path *= *"shim"/{print; bad=1} END{exit bad}' tools/vdfanqie/Cargo.toml tools/vdfanqie/shim/Cargo.toml; then
+    :
+else
+    fail "external crate dependency detected in tools/vdfanqie"
+fi
+
 echo "agent-rules-lint: ok"
