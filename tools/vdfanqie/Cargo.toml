@@ -5,6 +5,12 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "VeraDroid Rust zero-jank & appslim adaptation engine for Fanqie Novel 5.6.3.32"
 
+[dependencies]
+vdfanqie-shim = { path = "shim" }
+
+[workspace]
+members = ["shim"]
+
 [profile.release]
 opt-level = "z"
 lto = true

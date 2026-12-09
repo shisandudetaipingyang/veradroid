@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "vdfanqie"
 version = "0.1.0"
+dependencies = [
+ "vdfanqie-shim",
+]
+
+[[package]]
+name = "vdfanqie-shim"
+version = "0.1.0"

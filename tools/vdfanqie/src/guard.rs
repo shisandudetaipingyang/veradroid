@@ -47,6 +47,42 @@ enum ThreadRole {
     Noise,
 }
 
+
+/// Sliding-window supervisor restart budget (3 bursts / 120s -> 30s cooldown -> auto-recovery).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SupBudget {
+    burst: u32,
+    last_restart_ms: i64,
+    cooldown_until_ms: i64,
+}
+
+impl SupBudget {
+    pub fn new() -> Self {
+        Self {
+            burst: 0,
+            last_restart_ms: -1_000_000,
+            cooldown_until_ms: 0,
+        }
+    }
+
+    pub fn allow(&mut self, now_ms: i64) -> bool {
+        if now_ms < self.cooldown_until_ms {
+            return false;
+        }
+        if now_ms - self.last_restart_ms >= 120_000 {
+            self.burst = 0;
+        }
+        self.last_restart_ms = now_ms;
+        self.burst += 1;
+        if self.burst >= 3 {
+            self.cooldown_until_ms = now_ms + 30_000;
+            self.burst = 0;
+        }
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct GuardState {
     boosted_threads: HashMap<i32, (i32, ThreadRole)>, // tid -> (orig_nice, role)
@@ -499,5 +535,15 @@ mod tests {
         write_mem(&proc_root, 18_000, 200);
         st.tick(&cfg, 1250, &mut ops);
         assert_eq!(ops.signals, vec![(3001, SIGKILL)]);
+    }
+
+    #[test]
+    fn test_sup_budget_sliding_window_recovery() {
+        let mut b = SupBudget::new();
+        assert!(b.allow(1_000));
+        assert!(b.allow(2_000));
+        assert!(b.allow(3_000));
+        assert!(!b.allow(4_000));
+        assert!(b.allow(34_000));
     }
 }

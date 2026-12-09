@@ -48,7 +48,8 @@ fn usage() {
            vdfanqie inspect-apk <apk_path>\n  \
            vdfanqie emit-appslim\n  \
            vdfanqie guard [-w <work_dir>] [--proc-root <dir>] [--tick-ms <ms>] [--once]\n  \
-           vdfanqie status [-w <work_dir>] [--proc-root <dir>]",
+           vdfanqie status [-w <work_dir>] [--proc-root <dir>]\n  \
+           vdfanqie shim-info",
         PACKAGE, TARGET_VERSION_NAME, TARGET_VERSION_CODE
     );
 }
@@ -204,6 +205,13 @@ fn main() {
                 process::exit(1);
             };
             cmd_inspect_apk(Path::new(p))
+        }
+        "shim-info" => {
+            println!("libvdfanqie_shim.so: setpriority clamp + Skia 8MB/16384 + selective fastio + {} blocked telemetry domains", vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS.len());
+            for d in vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS {
+                println!("  block: {d}");
+            }
+            0
         }
         "emit-appslim" => {
             print!("{}", emit_appslim_block());

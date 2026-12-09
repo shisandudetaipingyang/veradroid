@@ -1,0 +1,10 @@
+[package]
+name = "vdfanqie-shim"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "In-process LD_PRELOAD Rust shim for Fanqie Novel 5.6.3.32 (modeled on vdshim_v4)"
+
+[lib]
+name = "vdfanqie_shim"
+crate-type = ["cdylib", "rlib"]

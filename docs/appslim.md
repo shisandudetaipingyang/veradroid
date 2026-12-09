@@ -111,3 +111,8 @@ KOReader、Moon+ Reader Pro、EinkBro、Readrops、Feeder、Material Files、Mar
   1. 番茄在前台时提升主线程、`RenderThread`、`hwuiTask*`、`UIThread` 调度与 I/O 优先级（翻页触摸冲刺期 600 ms 内提升至 `nice -10`），并将内部 APM/埋点/推送噪声线程降级为 `SCHED_IDLE` + `IOPRIO_CLASS_IDLE`。
   2. 遏制 `com.dragon.read:{push,pushservice,smp,miniapp*,minigame*,...}` 寄生子进程，击杀超限（默认 3 次）后自动转 `SIGSTOP` 冻结，避免 `START_STICKY` 反复拉起消耗 CPU。
   3. 三级内存与换页抖动保护：在低内存或 `pgmajfault` 飙升时冻结缓存后台三方应用、紧急换页死锁时精准终止单个高 `oom_score_adj` 后台进程，退出时自动 `SIGCONT` 解冻并恢复所有线程优先级。
+- **进程内 Rust `LD_PRELOAD` Shim（`tools/vdfanqie/shim` → `libvdfanqie_shim.so`）**：参考 VeraDroid Mini `vdshim_v4` 架构，以零外部依赖 Rust `cdylib` 注入 `com.dragon.read`：
+  1. `setpriority()` 钳位 + 64 槽无锁原子 TID 缓存：阻止网络/解码线程池自降级（`nice > 0` 钳位回 `0`），同时将遥测/APM/推送/广告线程固定至 `nice 15/19`。
+  2. `getaddrinfo()` O(1) 遥测/广告/推送域名拦截（直接返回 `EAI_NONAME`），严格放行书城、阅读、登录与图片 CDN 域名。
+  3. Skia 中文字体缓存调优（8 MB / 16384 项），避免翻页重复光栅化字形。
+  4. 选择性 Fast-IO（`fsync`/`fdatasync`/`syncfs`）：模式 1 跳过 `-wal` 日志与 APM/遥测路径的阻塞同步，降低 eMMC I/O 卡顿。
