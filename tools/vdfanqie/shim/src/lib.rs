@@ -33,7 +33,11 @@ static NEXT_FDATASYNC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT_SYNCFS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 #[repr(C)] struct Timespec { tv_sec: c_long, tv_nsec: c_long }
+#[cfg(target_os = "android")] const RTLD_LAZY: c_int = 1;
+#[cfg(target_os = "android")] const RTLD_NOLOAD: c_int = 4;
+#[cfg(target_os = "android")] static G_LIBC: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 extern "C" {
+    #[cfg(target_os = "android")] fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
     fn getpid() -> c_int;
@@ -50,10 +54,24 @@ extern "C" {
     #[cfg(target_os = "android")] { __errno() }
     #[cfg(not(target_os = "android"))] { __errno_location() }
 }
-#[inline(always)] unsafe fn resolve_next(slot: &AtomicPtr<c_void>, sym: &'static [u8]) -> *mut c_void {
+#[inline(always)] unsafe fn resolve_next(slot: &AtomicPtr<c_void>, sym: &'static [u8], self_fn: *const c_void) -> *mut c_void {
     let p = slot.load(Ordering::Acquire);
     if !p.is_null() { return p; }
+    #[cfg(target_os = "android")]
+    let mut r = {
+        let mut h = G_LIBC.load(Ordering::Acquire);
+        if h.is_null() {
+            h = dlopen(b"libc.so\0".as_ptr() as *const c_char, RTLD_NOLOAD | RTLD_LAZY);
+            if h.is_null() { h = dlopen(b"libc.so\0".as_ptr() as *const c_char, RTLD_LAZY); }
+            if !h.is_null() { G_LIBC.store(h, Ordering::Release); }
+        }
+        if !h.is_null() { dlsym(h, sym.as_ptr() as *const c_char) } else { std::ptr::null_mut() }
+    };
+    #[cfg(not(target_os = "android"))]
     let r = dlsym(RTLD_NEXT, sym.as_ptr() as *const c_char);
+    #[cfg(target_os = "android")]
+    if r.is_null() || r == self_fn as *mut c_void { r = dlsym(RTLD_NEXT, sym.as_ptr() as *const c_char); }
+    if r == self_fn as *mut c_void { return std::ptr::null_mut(); }
     if !r.is_null() { slot.store(r, Ordering::Release); }
     r
 }
@@ -164,7 +182,7 @@ fn fanqie_tick() {
         if let Ok(entries) = fs::read_dir("/proc/self/task") {
             for tid in entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()) {
                 if let Some(target) = fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok().and_then(|c| match_thread_nice(c.trim())) {
-                    unsafe { let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0"); if !p.is_null() { let _ = std::mem::transmute::<_, unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int>(p)(PRIO_PROCESS, tid as c_uint, target); } }
+                    unsafe { let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0", setpriority as *const c_void); if !p.is_null() { let _ = std::mem::transmute::<_, unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int>(p)(PRIO_PROCESS, tid as c_uint, target); } }
                 }
             }
         }
@@ -184,7 +202,7 @@ fn fastio_mode() -> i32 {
     G_FASTIO_CACHED.load(Ordering::Relaxed)
 }
 
-unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym: &'static [u8]) -> c_int {
+unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym: &'static [u8], self_fn: *const c_void) -> c_int {
     let saved = *errno_ptr();
     let skip = if is_syncfs { fastio_mode() != 0 } else {
         fanqie_tick();
@@ -195,7 +213,7 @@ unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym
         *errno_ptr() = saved;
         return 0;
     }
-    let p = resolve_next(slot, sym);
+    let p = resolve_next(slot, sym, self_fn);
     if p.is_null() { *errno_ptr() = ENOSYS; return -1; }
     *errno_ptr() = saved;
     std::mem::transmute::<_, unsafe extern "C" fn(c_int) -> c_int>(p)(fd)
@@ -207,7 +225,7 @@ unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym
         let tid = if who == 0 { syscall(SYS_GETTID) as i32 } else { who as i32 };
         if classify_thread_cached(tid).is_none() { prio = 0; }
     }
-    let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0");
+    let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0", setpriority as *const c_void);
     if p.is_null() { *errno_ptr() = ENOSYS; return -1; }
     *errno_ptr() = saved;
     std::mem::transmute::<_, unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int>(p)(which, who, prio)
@@ -217,14 +235,14 @@ unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym
     if !node.is_null() && is_fanqie_proc() {
         if let Ok(host) = CStr::from_ptr(node).to_str() { if is_blocked_telemetry_host(host) { *errno_ptr() = saved; return EAI_NONAME; } }
     }
-    let p = resolve_next(&NEXT_GETADDRINFO, b"getaddrinfo\0");
+    let p = resolve_next(&NEXT_GETADDRINFO, b"getaddrinfo\0", getaddrinfo as *const c_void);
     if p.is_null() { *errno_ptr() = saved; return EAI_NONAME; }
     *errno_ptr() = saved;
     std::mem::transmute::<_, unsafe extern "C" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> c_int>(p)(node, service, hints, res)
 }
-#[no_mangle] pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { hook_fd_sync(fd, false, &NEXT_FSYNC, b"fsync\0") }
-#[no_mangle] pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int { hook_fd_sync(fd, false, &NEXT_FDATASYNC, b"fdatasync\0") }
-#[no_mangle] pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int { hook_fd_sync(fd, true, &NEXT_SYNCFS, b"syncfs\0") }
+#[no_mangle] pub unsafe extern "C" fn fsync(fd: c_int) -> c_int { hook_fd_sync(fd, false, &NEXT_FSYNC, b"fsync\0", fsync as *const c_void) }
+#[no_mangle] pub unsafe extern "C" fn fdatasync(fd: c_int) -> c_int { hook_fd_sync(fd, false, &NEXT_FDATASYNC, b"fdatasync\0", fdatasync as *const c_void) }
+#[no_mangle] pub unsafe extern "C" fn syncfs(fd: c_int) -> c_int { hook_fd_sync(fd, true, &NEXT_SYNCFS, b"syncfs\0", syncfs as *const c_void) }
 
 #[cfg(test)]
 mod tests {

@@ -116,3 +116,4 @@ KOReader、Moon+ Reader Pro、EinkBro、Readrops、Feeder、Material Files、Mar
   2. `getaddrinfo()` O(1) 遥测/广告/推送域名拦截（直接返回 `EAI_NONAME`），严格放行书城、阅读、登录与图片 CDN 域名。
   3. Skia 中文字体缓存调优（8 MB / 16384 项），避免翻页重复光栅化字形。
   4. 选择性 Fast-IO（`fsync`/`fdatasync`/`syncfs`）：模式 1 跳过 `-wal` 日志与 APM/遥测路径的阻塞同步，降低 eMMC I/O 卡顿。
+  5. **KPW6 Android 7.1 ART 实测说明**：5.6.3.32 的 `classes6.dex`/`classes8.dex` 因混淆结构无法通过 `speed`/`speed-profile` 的 `DexFileVerifier`，应保持 `verify-at-runtime` 生成 `base.odex`；容器内通过 `wrap.com.dragon.read` 注入 `libvdfanqie_shim.so`，Bionic 下使用 `dlopen("libc.so", RTLD_NOLOAD | RTLD_LAZY)` 解析原始 `libc` 符号以避免 `RTLD_NEXT` 自递归。
