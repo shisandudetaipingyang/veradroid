@@ -97,6 +97,16 @@ vdshim_prepare() {
                 t "vdfanqie: libvdfanqie_shim.so installed" || { rm -f "$fq_dst.new"; t "vdfanqie: libvdfanqie_shim.so install failed"; }
         fi
     fi
+    _rc=$R/init.kindle.rc
+    if [ -f "$_rc" ]; then
+        if [ -f "$fq_dst" ] && ! grep -q "libvdfanqie_shim.so" "$_rc"; then
+            sed 's|export LD_PRELOAD /system/lib/libvdshim.so|export LD_PRELOAD /system/lib/libvdshim.so:/system/lib/libvdfanqie_shim.so|' "$_rc" > "$_rc.new" &&
+                chmod 644 "$_rc.new" && mv -f "$_rc.new" "$_rc" && t "vdfanqie: Zygote LD_PRELOAD enabled" || rm -f "$_rc.new"
+        elif [ ! -f "$fq_dst" ] && grep -q "libvdfanqie_shim.so" "$_rc"; then
+            sed 's|:/system/lib/libvdfanqie_shim.so||g' "$_rc" > "$_rc.new" &&
+                chmod 644 "$_rc.new" && mv -f "$_rc.new" "$_rc" && t "vdfanqie: Zygote LD_PRELOAD reverted (shim missing)" || rm -f "$_rc.new"
+        fi
+    fi
     return 0
 }
 # 系统合成：hwcomposer.kindle.so 随宿主程序发（bin/），开机前装进系统的 /system/lib/hw；
