@@ -2,7 +2,7 @@
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, time::UNIX_EPOCH};
 use crate::manifest::{is_noise_thread, is_parasite_subprocess, is_ui_critical_thread, PACKAGE};
 use crate::procfs::{read_dragon_threads, read_mem_snapshot, scan_android_procs, ProcInfo, ThreadInfo};
-use crate::sys::{SysOps, IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, SCHED_IDLE, SCHED_OTHER, SIGCONT, SIGKILL, SIGSTOP};
+use crate::sys::{fadvise_willneed, SysOps, IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, SCHED_IDLE, SCHED_OTHER, SIGCONT, SIGKILL, SIGSTOP};
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
     pub proc_root: PathBuf, pub work_dir: PathBuf, pub tick_ms: u64, pub touch_sprint_ms: i64,
@@ -151,4 +151,10 @@ impl GuardState {
         }
         TickStats { fanqie_fg, touch_sprint, mem_avail_kb: mem.mem_available_kb, pgmajfault_delta: pgmaj_delta, boosted_count: self.boosted_threads.len(), frozen_count: self.frozen_pids.len() }
     }
+}
+
+pub fn prefault_fanqie(app_dir: &Path) -> usize {
+    let mut n = ["oat/arm/base.odex", "oat/arm/base.art", "base.apk"].iter().filter(|r| fadvise_willneed(&app_dir.join(r))).count();
+    if let Ok(rd) = fs::read_dir(app_dir.join("lib/arm")) { for e in rd.flatten() { if e.path().extension().is_some_and(|x| x == "so") && fadvise_willneed(&e.path()) { n += 1; } } }
+    n
 }

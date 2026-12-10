@@ -851,3 +851,17 @@ fn prop_bug_mono_ms_monotonic_and_not_saturated() {
     assert!(t0 > 0 && t0 < i64::MAX / 2, "mono_ms() saturated or invalid: {t0}");
     assert!(t1 >= t0 + 10, "mono_ms() did not advance: t0={t0} t1={t1}");
 }
+
+#[test]
+fn prop_prefault_fanqie_safe_and_counts() {
+    let tmp = TempDir::new("prefault");
+    assert_eq!(vdfanqie::guard::prefault_fanqie(&tmp.0.join("missing")), 0);
+    fs::create_dir_all(tmp.0.join("oat/arm")).unwrap();
+    fs::create_dir_all(tmp.0.join("lib/arm")).unwrap();
+    fs::write(tmp.0.join("oat/arm/base.odex"), b"odex").unwrap();
+    fs::write(tmp.0.join("oat/arm/base.art"), b"art").unwrap();
+    fs::write(tmp.0.join("base.apk"), b"apk").unwrap();
+    fs::write(tmp.0.join("lib/arm/libtest.so"), b"so").unwrap();
+    fs::write(tmp.0.join("lib/arm/readme.txt"), b"txt").unwrap();
+    assert_eq!(vdfanqie::guard::prefault_fanqie(&tmp.0), 4);
+}

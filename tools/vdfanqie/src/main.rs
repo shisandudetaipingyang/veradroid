@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{env, path::{Path, PathBuf}, process, sync::atomic::{AtomicBool, Ordering}, thread, time::Duration};
-use vdfanqie::{axml, guard::{GuardConfig, GuardState}, manifest::{emit_appslim_block, is_parasite_subprocess, DISPLAY_PROFILE, PACKAGE, SLIM_COMPONENTS, TARGET_VERSION_CODE, TARGET_VERSION_NAME}, procfs::{read_mem_snapshot, scan_android_procs}, sys::{mono_ms, LinuxOps}};
+use vdfanqie::{axml, guard::{prefault_fanqie, GuardConfig, GuardState}, manifest::{emit_appslim_block, is_parasite_subprocess, DISPLAY_PROFILE, PACKAGE, SLIM_COMPONENTS, TARGET_VERSION_CODE, TARGET_VERSION_NAME}, procfs::{read_mem_snapshot, scan_android_procs}, sys::{mono_ms, LinuxOps}};
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn handle_sig(_: i32) { STOP_REQUESTED.store(true, Ordering::SeqCst); }
 extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
@@ -30,6 +30,7 @@ fn cmd_status(cfg: &GuardConfig) -> i32 {
 }
 fn cmd_guard(cfg: &GuardConfig, once: bool) -> i32 {
     unsafe { signal(2, handle_sig); signal(15, handle_sig); }
+    let _ = prefault_fanqie(Path::new("/mnt/base-us/system/veradroid/data/app/com.dragon.read-1"));
     let (mut state, mut ops) = (GuardState::new(), LinuxOps);
     loop {
         let s = state.tick(cfg, mono_ms(), &mut ops);

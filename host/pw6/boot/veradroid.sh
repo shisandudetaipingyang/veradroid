@@ -494,6 +494,21 @@ readahead_on
 loopdio_on
 type cpu_gov_tune >/dev/null 2>&1 && cpu_gov_tune
 weread_cache_guard
+
+# Fanqie 5.6.3.32 telemetry/cache tmpfs guard: keep hot log/cache writes off eMMC during cold start.
+fanqie_tmpfs_guard() {
+    _ftg_base="$SYS/data/data/com.dragon.read"
+    [ -d "$_ftg_base" ] || return 0
+    _ftg_uid=$(stat -c '%u' "$_ftg_base" 2>/dev/null || echo 10010)
+    _ftg_gid=$(stat -c '%g' "$_ftg_base" 2>/dev/null || echo 10010)
+    for _ftg_rel in files/npth files/applog cache/ttnet cache/gecko; do
+        _ftg_dir="$_ftg_base/$_ftg_rel"
+        mkdir -p "$_ftg_dir" 2>/dev/null || continue
+        grep -q " $_ftg_dir tmpfs " /proc/mounts 2>/dev/null && continue
+        mount -t tmpfs -o "size=24m,mode=0770,uid=$_ftg_uid,gid=$_ftg_gid" tmpfs "$_ftg_dir" 2>/dev/null || true
+    done
+}
+fanqie_tmpfs_guard
 net_setup
 netd_hostnet_fix   # chroot：换上不会在 wlan0 断开时卡死的 netd（network.sh）
 boot_mark_setup
