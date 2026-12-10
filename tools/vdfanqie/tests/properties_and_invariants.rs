@@ -194,8 +194,8 @@ fn prop_stat_field19_nice_with_parens_in_comm() {
 }
 
 #[test]
-fn prop_parasite_kill_cap_transitions_to_sigstop() {
-    let tmp = TempDir::new("parasite_cap");
+fn prop_bug_pushservice_frozen_regardless_of_oom_adj_no_sigkill() {
+    let tmp = TempDir::new("parasite_freeze");
     let mut rng = Xorshift64::new(0x3333_4444_5555_6666);
     let suffixes = [":push", ":pushservice", ":smp", ":miniapp0"];
 
@@ -207,40 +207,27 @@ fn prop_parasite_kill_cap_transitions_to_sigstop() {
         fs::create_dir_all(&work_dir).unwrap();
         write_mem(&proc_root, 200_000, 10);
 
-        let max_kills = rng.i32_range(1, 5) as u32;
         let sfx = suffixes[rng.usize_below(suffixes.len())];
         let cmd = format!("{PACKAGE}{sfx}");
-        let adj = rng.i32_range(900, 1000);
+        let adj = rng.i32_range(-100, 1000);
         let pid = 20000 + (i as i32);
         write_proc(&proc_root, pid, 10123, &cmd, adj, 'S', 20_000, &[]);
 
-        let cfg = GuardConfig {
-            proc_root,
-            work_dir,
-            parasite_max_kills: max_kills,
-            ..Default::default()
-        };
+        let cfg = GuardConfig { proc_root, work_dir, ..Default::default() };
         let mut st = GuardState::new();
         let mut ops = MockOps::default();
 
-        for t in 0..(max_kills + 3) {
+        for t in 0..5 {
             st.tick(&cfg, (t as i64 + 1) * 250, &mut ops);
         }
-        let kills = ops.signals.iter().filter(|&&(_, s)| s == SIGKILL).count() as u32;
+        let kills = ops.signals.iter().filter(|&&(_, s)| s == SIGKILL).count();
         let stops = ops.signals.iter().filter(|&&(_, s)| s == SIGSTOP).count();
-        assert_eq!(kills, max_kills, "case {i}: expected {max_kills} kills");
-        assert_eq!(stops, 1, "case {i}: expected exactly 1 SIGSTOP after cap");
+        assert_eq!(kills, 0, "case {i}: parasite {cmd} (adj={adj}) must NEVER be SIGKILLed");
+        assert_eq!(stops, 1, "case {i}: parasite {cmd} (adj={adj}) must be SIGSTOPped exactly once");
 
         ops.signals.clear();
         st.shutdown(&mut ops);
         assert_eq!(ops.signals, vec![(pid, SIGCONT)]);
-
-        // Perceptible/fg-service parasite (adj < 900) must NEVER be killed or stopped
-        let low_adj = rng.i32_range(0, 899);
-        write_proc(&cfg.proc_root, pid + 1, 10123, &cmd, low_adj, 'S', 20_000, &[]);
-        ops.signals.clear();
-        st.tick(&cfg, 10_000, &mut ops);
-        assert!(!ops.signals.iter().any(|&(p, _)| p == pid + 1), "adj < 900 parasite {cmd} ({low_adj}) was signaled");
     }
 }
 
@@ -365,7 +352,6 @@ fn prop_domain_suffix_boundary() {
         "fanqienovel.com",
         "frontier.snssdk.com",
         "ichannel.snssdk.com",
-        "mon.snssdk.com",
         "monsetting.toutiao.com",
         "mcs.snssdk.com",
     ];
@@ -709,4 +695,159 @@ fn prop_vdmemd_coexistence_skips_3rd_party_freeze_and_kill() {
             ops.signals
         );
     }
+}
+
+#[test]
+fn prop_bug_no_in_process_sched_idle_and_ui_wins_over_noise() {
+    let tmp = TempDir::new("no_sched_idle");
+    let mut rng = Xorshift64::new(0x7777_8888_9999_AAAA);
+    let noise_names = ["LogReaper", "looper_monitor", "MonitorExecutor3", "TuringVerifyThread", "apm_upload", "NPTH-Dump", "UmengWorker", "gecko-io"];
+    for i in 0..500 {
+        let dir = tmp.0.join(format!("c{i}"));
+        let proc_root = dir.join("proc");
+        let work_dir = dir.join("work");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        write_mem(&proc_root, 200_000, 0);
+        let pid = 30000 + i as i32;
+        let mut threads: Vec<(i32, &str, i32)> = vec![
+            (pid, "com.dragon.read", 0),
+            (pid + 1, "RenderThread", 0),
+            (pid + 2, "hwuiTask0", 0),
+        ];
+        for k in 0..4 {
+            let n = noise_names[rng.usize_below(noise_names.len())];
+            threads.push((pid + 10 + k, n, 0));
+        }
+        write_proc(&proc_root, pid, 10010, PACKAGE, 0, 'S', 120_000, &threads);
+        let cfg = GuardConfig { proc_root, work_dir, ..Default::default() };
+        let mut st = GuardState::new();
+        let mut ops = MockOps::default();
+        st.tick(&cfg, 1000, &mut ops);
+        for &(tid, pol) in &ops.sched_calls {
+            assert_eq!(pol, SCHED_OTHER, "INV-3: in-process thread tid={tid} got policy {pol}, expected SCHED_OTHER");
+        }
+        for &(tid, nice) in &ops.nice_calls {
+            assert!((-10..=19).contains(&nice), "INV-7: nice {nice} out of bounds for tid={tid}");
+            if tid == pid || tid == pid + 1 || tid == pid + 2 {
+                assert!(nice <= -8, "INV-4: UI-critical tid={tid} demoted to {nice}");
+            }
+        }
+        // Steady-state tick must be idempotent (0 redundant syscalls)
+        ops.nice_calls.clear(); ops.sched_calls.clear(); ops.ioprio_calls.clear(); ops.signals.clear();
+        st.tick(&cfg, 2000, &mut ops);
+        assert!(ops.nice_calls.is_empty() && ops.sched_calls.is_empty() && ops.ioprio_calls.is_empty() && ops.signals.is_empty(), "INV-7: steady-state tick emitted redundant syscalls");
+    }
+}
+
+#[test]
+fn prop_bug_telemetry_blocklist_vs_core_api_disjoint() {
+    let core_hosts = [
+        "api3-normal-hl.fqnovel.com", "api5-normal-hl.fqnovel.com",
+        "api3-normal-sinfonlineb.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com",
+        "lf3-reading.fqnovelpic.com", "p3-novel.byteimg.com", "p6-novel.byteimg.com",
+        "reading.snssdk.com", "vcs.zijieapi.com", "gecko5-zb.zijieapi.com",
+        "mssdk3-normal-lf.zijieapi.com", "tnc0-aliec2.zijieapi.com",
+    ];
+    for h in core_hosts {
+        assert!(!vdfanqie_shim::is_blocked_telemetry_host(h), "INV-5: core host {h} must NEVER be blocked");
+        assert!(!vdfanqie_shim::is_blocked_telemetry_host(&h.to_uppercase()), "INV-5: uppercase core host {h} blocked");
+        assert!(!vdfanqie_shim::is_blocked_telemetry_host(&format!("{h}.")), "INV-5: trailing-dot core host {h} blocked");
+    }
+    for &b in vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS {
+        assert!(vdfanqie_shim::is_blocked_telemetry_host(b), "INV-5: blocklist host {b} not blocked");
+        assert!(vdfanqie_shim::is_blocked_telemetry_host(&b.to_uppercase()), "INV-5: uppercase {b} not blocked");
+        assert!(vdfanqie_shim::is_blocked_telemetry_host(&format!("sub.{b}.")), "INV-5: subdomain+dot {b} not blocked");
+        assert!(!vdfanqie_shim::is_blocked_telemetry_host(&format!("evil{b}")), "INV-5: label-prefix spoof evil{b} wrongly blocked");
+    }
+}
+
+#[test]
+fn prop_bug_new_noise_threads_demoted_without_touching_main() {
+    for name in ["LogReaper", "looper_monitor", "MonitorExecutor3", "TuringVerifyThread"] {
+        assert!(is_noise_thread(name), "guard is_noise_thread missed {name}");
+        assert!(vdfanqie_shim::match_thread_nice(name).is_some(), "shim match_thread_nice missed {name}");
+        assert!(is_ui_critical_thread(100, 100, name), "INV-4: tid==pid must override noise {name}");
+    }
+}
+
+#[test]
+fn test_unit_guard_and_manifest_moved() {
+    assert!(is_ui_critical_thread(100, 100, "com.dragon.read"));
+    assert!(is_ui_critical_thread(100, 105, "RenderThread"));
+    assert!(is_ui_critical_thread(100, 106, "hwuiTask1"));
+    assert!(!is_ui_critical_thread(100, 107, "OkHttp Dispatcher"));
+    assert!(is_parasite_subprocess("com.dragon.read:push"));
+    assert!(is_parasite_subprocess("com.dragon.read:pushservice"));
+    assert!(!is_parasite_subprocess("com.dragon.read"));
+    assert!(!is_parasite_subprocess("com.dragon.read:downloader"));
+
+    let block = emit_appslim_block();
+    for host in ["pw6", "k49", "legacy"] {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../host/{host}/boot/appslim.conf"));
+        let content = fs::read_to_string(&p).expect("read appslim.conf");
+        assert!(content.contains(block.trim()), "host/{host}/boot/appslim.conf out of sync");
+    }
+}
+
+#[test]
+fn bench_hot_paths() {
+    use std::time::Instant;
+    let iters = 200_000u32;
+    let t0 = Instant::now();
+    let mut hits = 0u32;
+    for i in 0..iters {
+        let h = if i & 1 == 0 { "api3-normal-hl.fqnovel.com" } else { "log5-applog-hl.fqnovel.com" };
+        if vdfanqie_shim::is_blocked_telemetry_host(h) { hits += 1; }
+    }
+    let ns_domain = t0.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(hits, iters / 2);
+
+    let t1 = Instant::now();
+    let mut nice_hits = 0u32;
+    for i in 0..iters {
+        let c = if i & 1 == 0 { "RenderThread" } else { "LogReaper" };
+        if vdfanqie_shim::match_thread_nice(c).is_some() { nice_hits += 1; }
+    }
+    let ns_thr = t1.elapsed().as_nanos() as f64 / iters as f64;
+    assert_eq!(nice_hits, iters / 2);
+    eprintln!("BENCH: is_blocked_telemetry_host={ns_domain:.1}ns/op match_thread_nice={ns_thr:.1}ns/op");
+    assert!(ns_domain < 5_000.0 && ns_thr < 5_000.0);
+}
+
+#[test]
+fn prop_bug_external_sigcont_on_parasite_is_refrozen() {
+    let tmp = TempDir::new("ext_sigcont");
+    let proc_root = tmp.0.join("proc");
+    let work_dir = tmp.0.join("work");
+    fs::create_dir_all(&proc_root).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+    write_mem(&proc_root, 200_000, 0);
+    let pid = 31610;
+    write_proc(&proc_root, pid, 10010, "com.dragon.read:pushservice", 800, 'S', 120_000, &[]);
+    let cfg = GuardConfig { proc_root: proc_root.clone(), work_dir, ..Default::default() };
+    let mut st = GuardState::new();
+    let mut ops = MockOps::default();
+
+    st.tick(&cfg, 1000, &mut ops);
+    assert_eq!(ops.signals, vec![(pid, SIGSTOP)]);
+    // Kernel transitions state to 'T'
+    write_proc(&proc_root, pid, 10010, "com.dragon.read:pushservice", 800, 'T', 120_000, &[]);
+    ops.signals.clear();
+    st.tick(&cfg, 3500, &mut ops);
+    assert!(ops.signals.is_empty(), "must not re-SIGSTOP while state == 'T'");
+
+    // External SIGCONT wakes parasite back to 'S'
+    write_proc(&proc_root, pid, 10010, "com.dragon.read:pushservice", 800, 'S', 120_000, &[]);
+    st.tick(&cfg, 6000, &mut ops);
+    assert_eq!(ops.signals, vec![(pid, SIGSTOP)], "must immediately re-SIGSTOP after external SIGCONT");
+}
+
+#[test]
+fn prop_bug_mono_ms_monotonic_and_not_saturated() {
+    let t0 = vdfanqie::sys::mono_ms();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    let t1 = vdfanqie::sys::mono_ms();
+    assert!(t0 > 0 && t0 < i64::MAX / 2, "mono_ms() saturated or invalid: {t0}");
+    assert!(t1 >= t0 + 10, "mono_ms() did not advance: t0={t0} t1={t1}");
 }

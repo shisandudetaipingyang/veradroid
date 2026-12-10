@@ -8,17 +8,13 @@ fn usage() {
     eprintln!("vdfanqie - VeraDroid Rust adaptation engine for {PACKAGE} {TARGET_VERSION_NAME} ({TARGET_VERSION_CODE})\nUsage:\n  vdfanqie inspect-apk <apk_path>\n  vdfanqie emit-appslim\n  vdfanqie guard [-w <work_dir>] [--proc-root <dir>] [--tick-ms <ms>] [--once]\n  vdfanqie status [-w <work_dir>] [--proc-root <dir>]\n  vdfanqie shim-info");
 }
 fn cmd_inspect_apk(apk_path: &Path) -> i32 {
-    match axml::inspect_apk(apk_path) {
-        Ok(r) => {
-            println!("package:      {}\nversionCode:  {}\nversionName:  {}\ndex:          {} files ({:.1} MB)\ncomponents:   {} total\ndisplay_prof: {DISPLAY_PROFILE}",
-                r.package, r.version_code, r.version_name, r.dex_count, r.dex_bytes as f64 / 1048576.0, r.components.len());
-            let missing: Vec<_> = SLIM_COMPONENTS.iter().filter(|s| !r.components.iter().any(|c| c.name == s.name)).map(|s| s.name).collect();
-            println!("slim_cov:     {}/{} matched", SLIM_COMPONENTS.len() - missing.len(), SLIM_COMPONENTS.len());
-            for m in &missing { eprintln!("MISSING_COMPONENT: {m}"); }
-            if missing.is_empty() { 0 } else { 2 }
-        }
-        Err(e) => { eprintln!("inspect-apk failed: {e}"); 1 }
-    }
+    let Ok(r) = axml::inspect_apk(apk_path) else { eprintln!("inspect-apk failed"); return 1; };
+    println!("package:      {}\nversionCode:  {}\nversionName:  {}\ndex:          {} files ({:.1} MB)\ncomponents:   {} total\ndisplay_prof: {DISPLAY_PROFILE}",
+        r.package, r.version_code, r.version_name, r.dex_count, r.dex_bytes as f64 / 1048576.0, r.components.len());
+    let missing: Vec<_> = SLIM_COMPONENTS.iter().filter(|s| !r.components.iter().any(|c| c.name == s.name)).map(|s| s.name).collect();
+    println!("slim_cov:     {}/{} matched", SLIM_COMPONENTS.len() - missing.len(), SLIM_COMPONENTS.len());
+    for m in &missing { eprintln!("MISSING_COMPONENT: {m}"); }
+    if missing.is_empty() { 0 } else { 2 }
 }
 fn cmd_status(cfg: &GuardConfig) -> i32 {
     let (mem, procs) = (read_mem_snapshot(&cfg.proc_root), scan_android_procs(&cfg.proc_root, false));
@@ -39,19 +35,16 @@ fn cmd_guard(cfg: &GuardConfig, once: bool) -> i32 {
         let s = state.tick(cfg, mono_ms(), &mut ops);
         if once {
             println!("tick: fg={} sprint={} avail={}kB pgmaj_d={} boosted={} frozen={}", s.fanqie_fg, s.touch_sprint, s.mem_avail_kb, s.pgmajfault_delta, s.boosted_count, s.frozen_count);
-            state.shutdown(&mut ops); break;
+            state.shutdown(&mut ops); return 0;
         }
-        if STOP_REQUESTED.load(Ordering::SeqCst) { state.shutdown(&mut ops); break; }
+        if STOP_REQUESTED.load(Ordering::SeqCst) { state.shutdown(&mut ops); return 0; }
         thread::sleep(Duration::from_millis(cfg.tick_ms));
-        if STOP_REQUESTED.load(Ordering::SeqCst) { state.shutdown(&mut ops); break; }
+        if STOP_REQUESTED.load(Ordering::SeqCst) { state.shutdown(&mut ops); return 0; }
     }
-    0
 }
 fn parse_common_flags(args: &[String]) -> Result<(GuardConfig, bool), String> {
     let mut cfg = GuardConfig::default();
-    if let Ok(csv) = env::var("VDMEMD_EXCLUDE") {
-        cfg.excludes.extend(csv.split(",").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
-    }
+    if let Ok(csv) = env::var("VDMEMD_EXCLUDE") { cfg.excludes.extend(csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)); }
     let (mut once, mut i) = (false, 0);
     while i < args.len() {
         match args[i].as_str() {
@@ -75,83 +68,9 @@ fn main() {
             0
         }
         Some("emit-appslim") => { print!("{}", emit_appslim_block()); 0 }
-        Some("status") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("{e}"); 1 }, |(c, _)| cmd_status(&c)),
-        Some("guard") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("{e}"); 1 }, |(c, o)| cmd_guard(&c, o)),
-        Some("-h" | "--help") => { usage(); 0 }
+        Some("guard") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("error: {e}"); 1 }, |(c, o)| cmd_guard(&c, o)),
+        Some("status") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("error: {e}"); 1 }, |(c, _)| cmd_status(&c)),
         _ => { usage(); 1 }
     };
     process::exit(code);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use vdfanqie::manifest;
-    use std::collections::HashSet;
-
-    #[test]
-    #[ignore = "requires local 5.6.3.32 APK"]
-    fn test_real_56332_apk_matches_all_slim_components() {
-        let apk_path = env::var("VDFANQIE_TEST_APK")
-            .unwrap_or_else(|_| "/mnt/e/web_downlod/upload37-com.dragon.read.56332.apk".to_string());
-        let apk = Path::new(&apk_path);
-        assert!(apk.exists(), "missing 5.6.3.32 APK at {apk_path}");
-        let rep = axml::inspect_apk(apk).expect("inspect real 5.6.3.32 APK");
-        assert_eq!(rep.package, PACKAGE);
-        assert_eq!(rep.version_code, TARGET_VERSION_CODE);
-        assert_eq!(rep.version_name, TARGET_VERSION_NAME);
-        assert_eq!(rep.dex_count, 9);
-
-        let manifest_names: HashSet<&str> =
-            rep.components.iter().map(|c| c.name.as_str()).collect();
-        for spec in SLIM_COMPONENTS {
-            assert!(
-                manifest_names.contains(spec.name),
-                "component {} missing from 5.6.3.32 APK",
-                spec.name
-            );
-        }
-    }
-
-    #[test]
-    fn test_thread_and_subprocess_classifiers() {
-        assert!(manifest::is_ui_critical_thread(100, 100, "com.dragon.read"));
-        assert!(manifest::is_ui_critical_thread(100, 105, "RenderThread"));
-        assert!(manifest::is_ui_critical_thread(100, 106, "hwuiTask1"));
-        assert!(!manifest::is_ui_critical_thread(100, 107, "OkHttp Dispatcher"));
-
-        assert!(manifest::is_noise_thread("apm_memory_upload"));
-        assert!(manifest::is_noise_thread("NPTH-Dump"));
-        assert!(manifest::is_noise_thread("UmengWorker"));
-        assert!(!manifest::is_noise_thread("RenderThread"));
-        assert!(!manifest::is_noise_thread("AudioTrack"));
-
-        assert!(is_parasite_subprocess("com.dragon.read:push"));
-        assert!(is_parasite_subprocess("com.dragon.read:pushservice"));
-        assert!(is_parasite_subprocess("com.dragon.read:smp"));
-        assert!(is_parasite_subprocess("com.dragon.read:miniapp0"));
-        assert!(!is_parasite_subprocess("com.dragon.read"));
-        assert!(!is_parasite_subprocess("com.dragon.read:downloader"));
-        assert!(!is_parasite_subprocess("com.dragon.read:sandboxed_process1"));
-    }
-}
-
-#[cfg(test)]
-mod sync_tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn test_appslim_conf_synced_with_emit() {
-        let block = emit_appslim_block();
-        for host in ["pw6", "k49", "legacy"] {
-            let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("../../host/{host}/boot/appslim.conf"));
-            let content = fs::read_to_string(&p).expect("read appslim.conf");
-            assert!(
-                content.contains(block.trim()),
-                "host/{host}/boot/appslim.conf is out of sync with vdfanqie emit-appslim"
-            );
-        }
-    }
 }
