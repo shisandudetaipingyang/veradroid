@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, time::UNIX_EPOCH};
 use crate::manifest::{is_noise_thread, is_parasite_subprocess, is_ui_critical_thread, PACKAGE};
-use crate::procfs::{read_mem_snapshot, scan_android_procs, ProcInfo};
+use crate::procfs::{read_dragon_threads, read_mem_snapshot, scan_android_procs, ProcInfo, ThreadInfo};
 use crate::sys::{SysOps, IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, SCHED_IDLE, SCHED_OTHER, SIGCONT, SIGKILL, SIGSTOP};
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
@@ -44,6 +44,10 @@ pub struct GuardState {
     fg_since_ms: Option<i64>,
     last_compact_hint_ms: Option<i64>,
     pub compact_hints: u64,
+    cached_dragon_pid: Option<i32>,
+    last_full_scan_ms: Option<i64>,
+    last_thread_scan_ms: Option<i64>,
+    prev_touch_sprint: bool,
 }
 #[derive(Debug, Default, Clone)]
 pub struct TickStats {
@@ -57,6 +61,12 @@ pub fn is_protected_pkg(pkg: &str, excludes: &HashSet<String>) -> bool {
         || excludes.contains(base) || excludes.contains(pkg)
 }
 fn is_touch_sprint(work_dir: &Path, now_ms: i64, sprint_ms: i64) -> bool {
+    let lasttouch = work_dir.join("kfb/lasttouch");
+    if let Ok(Ok(mtime)) = fs::metadata(&lasttouch).map(|m| m.modified()) {
+        if let Ok(el) = mtime.elapsed() {
+            if el.as_millis() <= sprint_ms.max(0) as u128 { return true; }
+        }
+    }
     let kfb = work_dir.join("kfb/touch_ts");
     if let Ok(bytes) = fs::read(&kfb) {
         if let Some(arr) = bytes.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
@@ -91,39 +101,117 @@ fn is_fanqie_foreground(work_dir: &Path, procs: &[ProcInfo]) -> bool {
 }
 impl GuardState {
     pub fn new() -> Self { Self::default() }
+    fn apply_dragon_threads(&mut self, pid: i32, threads: &[ThreadInfo], target_nice: i32, ops: &mut dyn SysOps) {
+        let mut active = HashSet::new();
+        for th in threads {
+            if is_ui_critical_thread(pid, th.tid, &th.comm) {
+                active.insert(th.tid);
+                if !matches!(self.boosted_threads.get(&th.tid), Some((_, ThreadRole::UiCritical { nice })) if *nice == target_nice) {
+                    let orig = self.boosted_threads.get(&th.tid).map_or(th.nice, |(o, _)| *o);
+                    ops.set_sched(th.tid, SCHED_OTHER); ops.set_nice(th.tid, target_nice); ops.set_ioprio(th.tid, IOPRIO_CLASS_BE, 0);
+                    self.boosted_threads.insert(th.tid, (orig, ThreadRole::UiCritical { nice: target_nice }));
+                }
+            } else if is_noise_thread(&th.comm) {
+                active.insert(th.tid);
+                if !self.boosted_threads.contains_key(&th.tid) {
+                    ops.set_sched(th.tid, SCHED_OTHER); ops.set_nice(th.tid, 15); ops.set_ioprio(th.tid, IOPRIO_CLASS_IDLE, 0);
+                    self.boosted_threads.insert(th.tid, (th.nice, ThreadRole::Noise));
+                }
+            }
+        }
+        self.boosted_threads.retain(|tid, _| active.contains(tid));
+    }
+
     pub fn tick(&mut self, cfg: &GuardConfig, now_ms: i64, ops: &mut dyn SysOps) -> TickStats {
         let mem = read_mem_snapshot(&cfg.proc_root);
         let pgmaj_delta = self.prev_pgmajfault.map_or(0, |p| mem.pgmajfault.saturating_sub(p));
         self.prev_pgmajfault = Some(mem.pgmajfault);
-        let procs = scan_android_procs(&cfg.proc_root, true);
-        let fanqie_fg = is_fanqie_foreground(&cfg.work_dir, &procs);
         let touch_sprint = is_touch_sprint(&cfg.work_dir, now_ms, cfg.touch_sprint_ms);
+        let vdmemd_active = is_vdmemd_active(&cfg.work_dir, &cfg.proc_root);
+        let under_low = mem.mem_available_kb > 0 && mem.mem_available_kb < cfg.low_mem_kb;
+        let under_emerg = mem.mem_available_kb > 0 && mem.mem_available_kb < cfg.emerg_mem_kb;
+        let thrashing = pgmaj_delta >= cfg.pgmajfault_spike;
+
+        let fg_pkg = fs::read_to_string(cfg.work_dir.join("kfb/fg")).ok()
+            .or_else(|| fs::read_to_string(cfg.work_dir.join("appprof.pkg")).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let is_real_proc = cfg.proc_root == Path::new("/proc");
+        if is_real_proc
+            && fg_pkg.as_deref().is_some_and(|s| s != PACKAGE)
+            && vdmemd_active
+            && self.last_full_scan_ms.is_some_and(|t| now_ms.saturating_sub(t) < 3_000)
+        {
+            if !self.boosted_threads.is_empty() {
+                self.restore_all_threads(ops);
+            }
+            self.fg_since_ms = None;
+            self.prev_touch_sprint = touch_sprint;
+            return TickStats {
+                fanqie_fg: false, touch_sprint, mem_avail_kb: mem.mem_available_kb,
+                pgmajfault_delta: pgmaj_delta, boosted_count: 0, frozen_count: self.frozen_pids.len(),
+            };
+        }
+
+        let need_full_scan = !is_real_proc
+            || self.last_full_scan_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 2_000)
+            || (fg_pkg.as_deref() == Some(PACKAGE) && self.cached_dragon_pid.is_none())
+            || (!vdmemd_active && (under_low || thrashing));
+
+        if !need_full_scan && fg_pkg.as_deref() == Some(PACKAGE) {
+            if let Some(dpid) = self.cached_dragon_pid {
+                self.fg_since_ms.get_or_insert(now_ms);
+                let target_nice = if touch_sprint { -10 } else { -8 };
+                if touch_sprint != self.prev_touch_sprint {
+                    for (&tid, (_, role)) in &mut self.boosted_threads {
+                        if let ThreadRole::UiCritical { nice } = role {
+                            if *nice != target_nice {
+                                ops.set_nice(tid, target_nice);
+                                *nice = target_nice;
+                            }
+                        }
+                    }
+                }
+                if self.last_thread_scan_ms.is_none_or(|t| now_ms.saturating_sub(t) >= 1_500) {
+                    if let Some(threads) = read_dragon_threads(&cfg.proc_root, dpid) {
+                        self.apply_dragon_threads(dpid, &threads, target_nice, ops);
+                        self.last_thread_scan_ms = Some(now_ms);
+                    } else {
+                        self.cached_dragon_pid = None;
+                    }
+                }
+                if !touch_sprint && self.fg_since_ms.is_some_and(|s| now_ms.saturating_sub(s) >= 5_000)
+                    && self.last_compact_hint_ms.is_none_or(|p| now_ms.saturating_sub(p) >= 180_000)
+                {
+                    self.last_compact_hint_ms = Some(now_ms);
+                    self.compact_hints += 1;
+                }
+                self.prev_touch_sprint = touch_sprint;
+                return TickStats {
+                    fanqie_fg: true, touch_sprint, mem_avail_kb: mem.mem_available_kb,
+                    pgmajfault_delta: pgmaj_delta, boosted_count: self.boosted_threads.len(), frozen_count: self.frozen_pids.len(),
+                };
+            }
+        }
+
+        let procs = scan_android_procs(&cfg.proc_root, true);
+        self.last_full_scan_ms = Some(now_ms);
+        self.last_thread_scan_ms = Some(now_ms);
+        self.cached_dragon_pid = procs.iter().find(|p| p.cmdline == PACKAGE).map(|p| p.pid);
+        self.prev_touch_sprint = touch_sprint;
+        let fanqie_fg = is_fanqie_foreground(&cfg.work_dir, &procs);
         let alive: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
         self.frozen_pids.retain(|pid| alive.contains(pid));
         self.demoted_parasites.retain(|pid| alive.contains(pid));
         if fanqie_fg {
             self.fg_since_ms.get_or_insert(now_ms);
             let target_nice = if touch_sprint { -10 } else { -8 };
-            let mut active = HashSet::new();
-            for p in procs.iter().filter(|p| p.cmdline == PACKAGE) {
-                for th in &p.threads {
-                    if is_ui_critical_thread(p.pid, th.tid, &th.comm) {
-                        active.insert(th.tid);
-                        if !matches!(self.boosted_threads.get(&th.tid), Some((_, ThreadRole::UiCritical { nice })) if *nice == target_nice) {
-                            let orig = self.boosted_threads.get(&th.tid).map_or(th.nice, |(o, _)| *o);
-                            ops.set_sched(th.tid, SCHED_OTHER); ops.set_nice(th.tid, target_nice); ops.set_ioprio(th.tid, IOPRIO_CLASS_BE, 0);
-                            self.boosted_threads.insert(th.tid, (orig, ThreadRole::UiCritical { nice: target_nice }));
-                        }
-                    } else if is_noise_thread(&th.comm) {
-                        active.insert(th.tid);
-                        if !self.boosted_threads.contains_key(&th.tid) {
-                            ops.set_nice(th.tid, 15); ops.set_sched(th.tid, SCHED_IDLE); ops.set_ioprio(th.tid, IOPRIO_CLASS_IDLE, 0);
-                            self.boosted_threads.insert(th.tid, (th.nice, ThreadRole::Noise));
-                        }
-                    }
-                }
+            if let Some(p) = procs.iter().find(|p| p.cmdline == PACKAGE) {
+                self.apply_dragon_threads(p.pid, &p.threads, target_nice, ops);
+            } else {
+                self.boosted_threads.clear();
             }
-            self.boosted_threads.retain(|tid, _| active.contains(tid));
         } else {
             self.fg_since_ms = None;
             self.restore_all_threads(ops);
@@ -146,16 +234,12 @@ impl GuardState {
                 && (p.oom_score_adj < 900 || is_protected_pkg(&p.cmdline, &cfg.excludes)))
             .map(|p| p.pid).collect();
         for pid in to_thaw { if ops.send_signal(pid, SIGCONT) { self.frozen_pids.remove(&pid); } }
-        let under_low = mem.mem_available_kb > 0 && mem.mem_available_kb < cfg.low_mem_kb;
-        let under_emerg = mem.mem_available_kb > 0 && mem.mem_available_kb < cfg.emerg_mem_kb;
-        let thrashing = pgmaj_delta >= cfg.pgmajfault_spike;
         if fanqie_fg && !touch_sprint && self.fg_since_ms.is_some_and(|s| now_ms.saturating_sub(s) >= 5_000)
             && self.last_compact_hint_ms.is_none_or(|p| now_ms.saturating_sub(p) >= 180_000)
         {
             self.last_compact_hint_ms = Some(now_ms);
             self.compact_hints += 1;
         }
-        let vdmemd_active = is_vdmemd_active(&cfg.work_dir, &cfg.proc_root);
         if !vdmemd_active && (under_low || thrashing) {
             for p in &procs {
                 if p.oom_score_adj >= 900 && p.state != 'T' && !is_protected_pkg(&p.cmdline, &cfg.excludes)
@@ -307,10 +391,11 @@ mod tests {
         assert!(ops.nice_calls.contains(&(1000, -8)));
         assert!(ops.nice_calls.contains(&(1001, -8)));
         assert!(ops.nice_calls.contains(&(1002, 15)));
-        assert!(ops.sched_calls.contains(&(1002, SCHED_IDLE)));
+        assert!(ops.sched_calls.contains(&(1002, SCHED_OTHER)));
 
         // Trigger touch sprint via real 8-byte binary kfb/touch_ts
         ops.nice_calls.clear();
+        fs::create_dir_all(&proc_root).unwrap();
         fs::create_dir_all(work_dir.join("kfb")).unwrap();
         fs::write(work_dir.join("kfb/touch_ts"), &10_100u64.to_le_bytes()).unwrap();
         let stats2 = st.tick(&cfg, 10_250, &mut ops);
@@ -426,5 +511,28 @@ mod tests {
         assert!(b.allow(3_000));
         assert!(!b.allow(4_000));
         assert!(b.allow(34_000));
+    }
+
+    #[test]
+    fn test_kfb_lasttouch_mtime_triggers_sprint_and_read_dragon_threads() {
+        let tmp = TempDir::new("lasttouch");
+        let proc_root = tmp.0.join("proc");
+        let work_dir = tmp.0.join("work");
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(work_dir.join("kfb")).unwrap();
+        write_mem(&proc_root, 120_000, 100);
+        write_proc(&proc_root, 1000, 10123, "com.dragon.read", 0, 'R', 180_000, &[(1000, "com.dragon.read", 0)]);
+        write_proc(&proc_root, 1001, 10124, "com.other.app", 0, 'S', 50_000, &[]);
+
+        assert!(read_dragon_threads(&proc_root, 1000).is_some());
+        assert!(read_dragon_threads(&proc_root, 1001).is_none());
+
+        fs::write(work_dir.join("kfb/lasttouch"), b"1").unwrap();
+        let cfg = GuardConfig { proc_root, work_dir, ..Default::default() };
+        let mut st = GuardState::new();
+        let mut ops = MockOps::default();
+        let stats = st.tick(&cfg, 5_000, &mut ops);
+        assert!(stats.touch_sprint);
+        assert!(ops.nice_calls.contains(&(1000, -10)));
     }
 }

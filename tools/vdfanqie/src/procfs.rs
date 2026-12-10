@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 #[derive(Debug, Clone, Default)]
 pub struct MemSnapshot {
@@ -61,6 +63,10 @@ pub fn scan_android_procs(proc_root: &Path, read_threads_for_dragon: bool) -> Ve
     for entry in entries.flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
         let pdir = entry.path();
+        #[cfg(unix)]
+        if proc_root == Path::new("/proc") && fs::metadata(&pdir).is_ok_and(|m| m.uid() < 10000) {
+            continue;
+        }
         let Ok(status) = fs::read_to_string(pdir.join("status")) else { continue };
         let (uid, rss_kb) = parse_uid_and_rss(&status);
         if uid < 10000 { continue; }
@@ -83,4 +89,22 @@ pub fn scan_android_procs(proc_root: &Path, read_threads_for_dragon: bool) -> Ve
         procs.push(ProcInfo { pid, uid, cmdline, oom_score_adj, state, rss_kb, threads });
     }
     procs
+}
+
+pub fn read_dragon_threads(proc_root: &Path, pid: i32) -> Option<Vec<ThreadInfo>> {
+    let pdir = proc_root.join(pid.to_string());
+    let cmd_b = fs::read(pdir.join("cmdline")).ok()?;
+    let cmdline = cmd_b.split(|&b| b == 0).next().map(|s| String::from_utf8_lossy(s)).unwrap_or_default();
+    if cmdline.trim() != "com.dragon.read" {
+        return None;
+    }
+    let mut threads = Vec::new();
+    let td = fs::read_dir(pdir.join("task")).ok()?;
+    for te in td.flatten() {
+        let Some(tid) = te.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+        let comm = fs::read_to_string(te.path().join("comm")).unwrap_or_default().trim().to_string();
+        let nice = fs::read_to_string(te.path().join("stat")).ok().map_or(0, |s| parse_stat_state_and_nice(&s).1);
+        threads.push(ThreadInfo { tid, comm, nice });
+    }
+    Some(threads)
 }
