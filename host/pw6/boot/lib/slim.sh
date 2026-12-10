@@ -306,12 +306,13 @@ aot_fetch_pkg() { # pkg
         *) t "aot: skip $_af_pkg (install dir ${_af_app##*/} is not -1 / -2, fallback local dex2oat)"; return 1 ;;
     esac
 
-    # Fast skip if already compiled with speed-profile/speed/everything/space + non-empty base.art
+    # Fast skip if already compiled: speed/everything/space need non-empty base.odex; speed-profile also expects base.art
     _af_oat="$_af_app/oat/arm"
-    if [ -f "$_af_oat/base.odex" ] && [ -s "$_af_oat/base.art" ]; then
+    if [ -s "$_af_oat/base.odex" ]; then
         _af_cur_flt=$(dd if="$_af_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
         case "$_af_cur_flt" in
-            speed-profile|speed|everything|space) return 0 ;;
+            speed|everything|space) return 0 ;;
+            speed-profile) [ -s "$_af_oat/base.art" ] && return 0 ;;
         esac
     fi
 
@@ -326,8 +327,17 @@ aot_fetch_pkg() { # pkg
     if [ "$_af_need_idx" = 1 ]; then
         _af_idx_tmp="$_af_idx.tmp.$$"
         _af_got_idx=0
-        if [ -n "${AOT_INDEX_URL:-}" ]; then
-            curl -4 --http1.1 -fLsS --connect-timeout 8 --max-time 20 "$AOT_INDEX_URL" -o "$_af_idx_tmp" 2>/dev/null && _af_got_idx=1
+        _af_cfg_url="${AOT_INDEX_URL:-}"
+        if [ -z "$_af_cfg_url" ]; then
+            for _af_uf in "${W:-}/aot-index.url" "${B:-}/aot-index.url"; do
+                if [ -r "$_af_uf" ]; then
+                    read -r _af_cfg_url < "$_af_uf" 2>/dev/null || true
+                    [ -n "$_af_cfg_url" ] && break
+                fi
+            done
+        fi
+        if [ -n "$_af_cfg_url" ]; then
+            curl -4 --http1.1 -fLsS --connect-timeout 8 --max-time 20 "$_af_cfg_url" -o "$_af_idx_tmp" 2>/dev/null && _af_got_idx=1
         else
             for _af_iu in "https://dl.wenjin.jp/static/aot-index.json" "https://veradroid.wenjin.jp/static/aot-index.json"; do
                 if curl -4 --http1.1 -fLsS --connect-timeout 8 --max-time 20 "$_af_iu" -o "$_af_idx_tmp" 2>/dev/null && [ -s "$_af_idx_tmp" ]; then
@@ -463,18 +473,25 @@ aot_fetch_pkg() { # pkg
     _af_odex="$_af_ext/base.odex"
     _af_art="$_af_ext/base.art"
     _af_meta="$_af_ext/meta.txt"
-    if [ ! -s "$_af_odex" ] || [ ! -s "$_af_art" ] || [ ! -r "$_af_meta" ]; then
+    if [ ! -s "$_af_odex" ] || [ ! -r "$_af_meta" ]; then
         rm -rf "$_af_ext" 2>/dev/null || true
         t "aot: incomplete tarball for $_af_pkg"
         return 1
     fi
-    _af_m_apk=""; _af_m_boot=""
+    _af_m_apk=""; _af_m_boot=""; _af_m_art_sz="0"
     while IFS='=' read -r _af_k _af_v || [ -n "$_af_k" ]; do
         case "$_af_k" in
             apk_sha256)      _af_m_apk=$(printf '%s' "$_af_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
             boot_art_sha256) _af_m_boot=$(printf '%s' "$_af_v" | tr -cd '0-9a-fA-F' | tr 'A-Z' 'a-z') ;;
+            art_size)        _af_m_art_sz=$(printf '%s' "$_af_v" | tr -cd '0-9') ;;
         esac
     done < "$_af_meta"
+    [ -n "$_af_m_art_sz" ] || _af_m_art_sz=0
+    if [ "$_af_m_art_sz" -gt 0 ] 2>/dev/null && [ ! -s "$_af_art" ]; then
+        rm -rf "$_af_ext" 2>/dev/null || true
+        t "aot: missing base.art (art_size=$_af_m_art_sz) for $_af_pkg"
+        return 1
+    fi
     if [ "$_af_m_apk" != "$_af_apk_sha" ] || [ "$_af_m_boot" != "$_af_boot_sha" ]; then
         rm -rf "$_af_ext" 2>/dev/null || true
         t "aot: meta.txt sha256 mismatch for $_af_pkg"
@@ -484,12 +501,26 @@ aot_fetch_pkg() { # pkg
     mkdir -p "$_af_oat" 2>/dev/null || { rm -rf "$_af_ext"; return 1; }
     chmod 755 "$_af_app/oat" "$_af_oat" 2>/dev/null || true
     chown 1000:1000 "$_af_app/oat" "$_af_oat" 2>/dev/null || true
-    if mv -f "$_af_odex" "$_af_oat/base.odex.tmp.$$" 2>/dev/null \
-        && mv -f "$_af_art" "$_af_oat/base.art.tmp.$$" 2>/dev/null \
-        && chmod 644 "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.art.tmp.$$" 2>/dev/null \
-        && { chown 1000:1000 "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.art.tmp.$$" 2>/dev/null || true; } \
-        && mv -f "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.odex" 2>/dev/null \
-        && mv -f "$_af_oat/base.art.tmp.$$" "$_af_oat/base.art" 2>/dev/null; then
+    _af_inst_ok=0
+    if [ -s "$_af_art" ]; then
+        if mv -f "$_af_odex" "$_af_oat/base.odex.tmp.$$" 2>/dev/null \
+            && mv -f "$_af_art" "$_af_oat/base.art.tmp.$$" 2>/dev/null \
+            && chmod 644 "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.art.tmp.$$" 2>/dev/null \
+            && { chown 1000:1000 "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.art.tmp.$$" 2>/dev/null || true; } \
+            && mv -f "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.odex" 2>/dev/null \
+            && mv -f "$_af_oat/base.art.tmp.$$" "$_af_oat/base.art" 2>/dev/null; then
+            _af_inst_ok=1
+        fi
+    else
+        if mv -f "$_af_odex" "$_af_oat/base.odex.tmp.$$" 2>/dev/null \
+            && chmod 644 "$_af_oat/base.odex.tmp.$$" 2>/dev/null \
+            && { chown 1000:1000 "$_af_oat/base.odex.tmp.$$" 2>/dev/null || true; } \
+            && mv -f "$_af_oat/base.odex.tmp.$$" "$_af_oat/base.odex" 2>/dev/null; then
+            rm -f "$_af_oat/base.art" 2>/dev/null || true
+            _af_inst_ok=1
+        fi
+    fi
+    if [ "$_af_inst_ok" = 1 ]; then
         rm -rf "$_af_ext" 2>/dev/null || true
         [ -n "${W:-}" ] && {
             if [ -f "$W/compile.queue" ]; then

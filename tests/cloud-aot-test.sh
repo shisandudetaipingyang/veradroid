@@ -134,4 +134,37 @@ if run_aot cn.com.langeasy.LangEasyLexis >/dev/null; then fail "T7: should rejec
 # T8: APP_AOT_CLOUD=0 kill switch
 if APP_AOT_CLOUD=0 run_aot cn.com.langeasy.LangEasyLexis >/dev/null; then fail "T8: APP_AOT_CLOUD=0 should return 1"; fi
 
-echo "cloud-aot-test: ok (8/8)"
+# T9: odex-only speed AOT (no base.art, like Fanqie 5.6.3.32) + stale base.art cleanup + fast-skip
+printf 'FANQIE_APK_PAYLOAD_5.6.3.32' > "$T/src/fanqie.apk"
+make_odex "$T/src/fanqie.odex" "FANQIE_SPEED_ODEX"
+sh tools/cloud-aot.sh package --pkg com.dragon.read --apk "$T/src/fanqie.apk" \
+    --boot-art "$T/r/system/framework/arm/boot.art" --odex "$T/src/fanqie.odex" \
+    --out-dir "$T/repo" --base-url "$BASE_URL" --install-dir 1 --tag fanqie-56332 >/dev/null
+# Restore corrupted langeasy tarball before re-verifying full index
+sh tools/cloud-aot.sh package --pkg cn.com.langeasy.LangEasyLexis --apk "$T/src/langeasy.apk" \
+    --boot-art "$T/r/system/framework/arm/boot.art" --odex "$T/src/langeasy.odex" --art "$T/src/langeasy.art" \
+    --out-dir "$T/repo" --base-url "$BASE_URL" --install-dir 1 --tag langeasy-51110 >/dev/null
+sh tools/cloud-aot.sh verify --index "$T/repo/aot-index.json" --dir "$T/repo" >/dev/null
+
+mkdir -p "$T/sys/data/app/com.dragon.read-1/oat/arm"
+cp "$T/src/fanqie.apk" "$T/sys/data/app/com.dragon.read-1/base.apk"
+printf 'STALE_APP_IMAGE' > "$T/sys/data/app/com.dragon.read-1/oat/arm/base.art"
+rm -f "$T/w/aot-index.json"
+run_aot com.dragon.read >/dev/null || fail "T9: odex-only aot_fetch_pkg fanqie failed"
+cmp -s "$T/src/fanqie.odex" "$T/sys/data/app/com.dragon.read-1/oat/arm/base.odex" || fail "T9: fanqie odex mismatch"
+[ ! -e "$T/sys/data/app/com.dragon.read-1/oat/arm/base.art" ] || fail "T9: stale base.art not removed"
+: > "$T/sha_calls"
+run_aot com.dragon.read >/dev/null || fail "T9: odex-only speed fast-skip failed"
+[ ! -s "$T/sha_calls" ] || fail "T9: sha256sum called on already-compiled speed odex"
+
+# T10: $W/aot-index.url discovery when AOT_INDEX_URL env var is unset
+rm -rf "$T/sys/data/app/com.dragon.read-1/oat" "$T/w/aot-index.json"
+printf '%s/aot-index.json\n' "$BASE_URL" > "$T/w/aot-index.url"
+PATH="$T/bin:$PATH" R="$T/r" SYS="$T/sys" W="$T/w" APP_AOT_CLOUD=1 sh -c '
+    t() { echo "LOG $*"; }
+    . host/pw6/boot/lib/slim.sh
+    aot_fetch_pkg com.dragon.read
+' >/dev/null || fail "T10: aot-index.url file discovery failed"
+cmp -s "$T/src/fanqie.odex" "$T/sys/data/app/com.dragon.read-1/oat/arm/base.odex" || fail "T10: fanqie odex mismatch"
+
+echo "cloud-aot-test: ok (10/10)"

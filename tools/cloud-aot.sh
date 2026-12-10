@@ -8,10 +8,10 @@ usage() {
     cat <<'USG'
 Usage:
   cloud-aot.sh package --pkg <pkg> --apk <base.apk> --boot-art <boot.art> \
-      --odex <base.odex> --art <base.art> --out-dir <dir> --base-url <url> \
+      --odex <base.odex> [--art <base.art>] --out-dir <dir> --base-url <url> \
       [--install-dir 1|2] [--tag <tag>] [--index <aot-index.json>]
   cloud-aot.sh harvest --pkg <pkg> --ssh-cmd <cmd> --out-dir <dir> --base-url <url> \
-      [--filter speed|space|speed-profile] [--index <aot-index.json>]
+      [--filter speed|space|speed-profile] [--no-compile] [--tag <tag>] [--index <aot-index.json>]
   cloud-aot.sh serve --dir <dir> [--port 8788]
   cloud-aot.sh verify --index <aot-index.json> --dir <dir>
 USG
@@ -43,7 +43,11 @@ cmd_package() {
             *) echo "Unknown arg: $1" >&2; usage ;;
         esac
     done
-    [ -n "$pkg" ] && [ -r "$apk" ] && [ -r "$boot_art" ] && [ -s "$odex" ] && [ -s "$art" ] && [ -n "$out_dir" ] && [ -n "$base_url" ] || usage
+    [ -n "$pkg" ] && [ -r "$apk" ] && [ -r "$boot_art" ] && [ -s "$odex" ] && [ -n "$out_dir" ] && [ -n "$base_url" ] || usage
+    if [ -n "$art" ] && [ ! -s "$art" ]; then
+        echo "art file is empty or unreadable: $art" >&2
+        exit 2
+    fi
     case "$install_dir" in 1|2) ;; *) echo "install-dir must be 1 or 2" >&2; exit 2 ;; esac
     [ -n "$tag" ] || tag=$pkg
     [ -n "$index" ] || index="$out_dir/aot-index.json"
@@ -52,7 +56,11 @@ cmd_package() {
     apk_sha=$(sha256_lower "$apk")
     boot_sha=$(sha256_lower "$boot_art")
     odex_sz=$(wc -c < "$odex" | tr -d ' ')
-    art_sz=$(wc -c < "$art" | tr -d ' ')
+    if [ -n "$art" ]; then
+        art_sz=$(wc -c < "$art" | tr -d ' ')
+    else
+        art_sz=0
+    fi
     flt=$(odex_filter "$odex" || true)
     [ -n "$flt" ] || flt="unknown"
 
@@ -64,7 +72,11 @@ cmd_package() {
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     cp -f "$odex" "$stage/base.odex"
-    cp -f "$art" "$stage/base.art"
+    tar_members="base.odex meta.txt"
+    if [ -n "$art" ]; then
+        cp -f "$art" "$stage/base.art"
+        tar_members="base.odex base.art meta.txt"
+    fi
     cat > "$stage/meta.txt" <<META
 pkg=$pkg
 install_dir=$install_dir
@@ -74,7 +86,8 @@ boot_art_sha256=$boot_sha
 odex_size=$odex_sz
 art_size=$art_sz
 META
-    tar -czf "$tar_path.tmp" -C "$stage" base.odex base.art meta.txt
+    # shellcheck disable=SC2086
+    tar -czf "$tar_path.tmp" -C "$stage" $tar_members
     mv -f "$tar_path.tmp" "$tar_path"
     tar_sha=$(sha256_lower "$tar_path")
     rm -rf "$stage"
@@ -121,7 +134,7 @@ PY
 }
 
 cmd_harvest() {
-    pkg="" ssh_cmd="" out_dir="" base_url="" flt="speed" index=""
+    pkg="" ssh_cmd="" out_dir="" base_url="" flt="speed" index="" no_compile=0 tag=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --pkg) pkg=$2; shift 2 ;;
@@ -129,6 +142,8 @@ cmd_harvest() {
             --out-dir) out_dir=$2; shift 2 ;;
             --base-url) base_url=${2%/}; shift 2 ;;
             --filter) flt=$2; shift 2 ;;
+            --no-compile) no_compile=1; shift ;;
+            --tag) tag=$2; shift 2 ;;
             --index) index=$2; shift 2 ;;
             *) echo "Unknown arg: $1" >&2; usage ;;
         esac
@@ -138,7 +153,9 @@ cmd_harvest() {
 
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
-    $ssh_cmd "sh /mnt/base-us/veradroid/boot/ashell.sh 'am force-stop $pkg; cmd package compile -m $flt -f $pkg'"
+    if [ "$no_compile" != 1 ]; then
+        $ssh_cmd "sh /mnt/base-us/veradroid/boot/ashell.sh 'am force-stop $pkg; cmd package compile -m $flt -f $pkg'"
+    fi
     info=$($ssh_cmd "for d in /mnt/base-us/system/veradroid/data/app/${pkg}-*; do [ -f \"\$d/base.apk\" ] && echo \"\$d\"; done | head -n 1")
     [ -n "$info" ] || { echo "Package $pkg not found on target" >&2; exit 1; }
     case "$info" in *-1) dn=1 ;; *-2) dn=2 ;; *) echo "Unsupported dir $info" >&2; exit 1 ;; esac
@@ -146,11 +163,19 @@ cmd_harvest() {
     $ssh_cmd "cat /mnt/base-us/system/veradroid/rootfs/system/framework/arm/boot.art" > "$work/boot.art"
     $ssh_cmd "cat '$info/base.apk'" > "$work/base.apk"
     $ssh_cmd "cat '$info/oat/arm/base.odex'" > "$work/base.odex"
-    $ssh_cmd "cat '$info/oat/arm/base.art'" > "$work/base.art"
+    has_art=$($ssh_cmd "[ -s '$info/oat/arm/base.art' ] && echo 1 || echo 0")
+    art_args=""
+    if [ "$has_art" = 1 ]; then
+        $ssh_cmd "cat '$info/oat/arm/base.art'" > "$work/base.art"
+        art_args="--art $work/base.art"
+    fi
 
+    tag_args=""
+    [ -n "$tag" ] && tag_args="--tag $tag"
+    # shellcheck disable=SC2086
     cmd_package --pkg "$pkg" --apk "$work/base.apk" --boot-art "$work/boot.art" \
-        --odex "$work/base.odex" --art "$work/base.art" --out-dir "$out_dir" \
-        --base-url "$base_url" --install-dir "$dn" --index "$index"
+        --odex "$work/base.odex" $art_args --out-dir "$out_dir" \
+        --base-url "$base_url" --install-dir "$dn" $tag_args --index "$index"
 }
 
 cmd_serve() {
@@ -202,9 +227,12 @@ for it in items:
         assert got_sha == want_sha, f"{fname}: sha256 mismatch {got_sha} != {want_sha}"
         with tarfile.open(fpath, "r:gz") as tf:
             names = tf.getnames()
-            for req in ("base.odex", "base.art", "meta.txt"):
+            for req in ("base.odex", "meta.txt"):
                 assert req in names, f"{fname}: missing {req}"
             meta = dict(line.split("=", 1) for line in tf.extractfile("meta.txt").read().decode().splitlines() if "=" in line)
+            need_art = int(meta.get("art_size", "0") or "0") > 0 or int(it.get("art_size", 0) or 0) > 0
+            if need_art:
+                assert "base.art" in names, f"{fname}: missing base.art (art_size > 0)"
             assert meta.get("apk_sha256", "").lower() == apk_sha, f"{fname}: meta apk_sha256 mismatch"
             assert meta.get("boot_art_sha256", "").lower() == boot_sha, f"{fname}: meta boot_art_sha256 mismatch"
 print(f"verified {len(items)} index entries")
