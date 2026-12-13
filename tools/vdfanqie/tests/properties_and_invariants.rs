@@ -135,10 +135,12 @@ fn write_proc(
 }
 
 #[test]
-fn prop_activity_and_auth_never_disabled() {
-    assert_eq!(SLIM_COMPONENTS.len(), 62);
+fn prop_only_versioned_ad_activity_and_no_auth_disabled() {
+    const AD: &str = "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity";
+    assert_eq!(SLIM_COMPONENTS.len(), 63);
+    assert_eq!(SLIM_COMPONENTS.iter().filter(|c| c.kind == "activity").map(|c| c.name).collect::<Vec<_>>(), [AD]);
     for c in SLIM_COMPONENTS {
-        assert!(!c.name.ends_with("Activity"), "Activity forbidden: {}", c.name);
+        assert!(c.name == AD || !c.name.ends_with("Activity"), "Activity forbidden: {}", c.name);
         assert!(!c.name.contains(".account."), "account forbidden: {}", c.name);
         assert!(!c.name.contains("Login"), "Login forbidden: {}", c.name);
         assert!(!c.name.contains("Authenticator"), "Authenticator forbidden: {}", c.name);
@@ -158,6 +160,7 @@ fn prop_activity_and_auth_never_disabled() {
     }
 
     let block = emit_appslim_block();
+    assert!(include_str!("../../../host/pw6/boot/appslim.conf").contains(&block));
     assert!(block.contains("com.dragon.read 56332 @default=on"));
 
     let mut rng = Xorshift64::new(0x1111_2222_3333_4444);
@@ -430,7 +433,7 @@ fn prop_three_host_appslim_identity() {
 }
 
 #[test]
-fn prop_real_56332_apk_62_of_62_coverage() {
+fn prop_real_56332_apk_component_coverage() {
     let apk = Path::new("/mnt/e/web_downlod/upload37-com.dragon.read.56332.apk");
     if !apk.exists() {
         return;
@@ -864,4 +867,26 @@ fn prop_prefault_fanqie_safe_and_counts() {
     fs::write(tmp.0.join("lib/arm/libtest.so"), b"so").unwrap();
     fs::write(tmp.0.join("lib/arm/readme.txt"), b"txt").unwrap();
     assert_eq!(vdfanqie::guard::prefault_fanqie(&tmp.0), 4);
+}
+
+#[test]
+fn foreground_signal_wins_over_stale_profile_and_oom_adj() {
+    let tmp = TempDir::new("foreground");
+    let cfg = GuardConfig { proc_root: tmp.0.join("proc"), work_dir: tmp.0.join("work"), ..Default::default() };
+    fs::create_dir_all(cfg.work_dir.join("kfb")).unwrap();
+    let fg = cfg.work_dir.join("kfb/fg");
+    let profile = cfg.work_dir.join("appprof.pkg");
+    let mut guard = GuardState::new();
+    let mut ops = MockOps::default();
+    write_proc(&cfg.proc_root, 1000, 10123, PACKAGE, 900, 'S', 1234, &[(1000, "main", 0)]);
+    fs::write(&profile, "home").unwrap();
+    fs::write(&fg, PACKAGE).unwrap();
+    assert_eq!(guard.tick(&cfg, 1000, &mut ops).boosted_count, 1);
+    fs::write(&profile, PACKAGE).unwrap();
+    fs::write(&fg, "home").unwrap();
+    fs::write(cfg.proc_root.join("1000/oom_score_adj"), "0").unwrap();
+    assert!(!guard.tick(&cfg, 2000, &mut ops).fanqie_fg);
+    assert!(ops.nice_calls.contains(&(1000, 0)));
+    fs::write(&fg, "").unwrap();
+    assert!(guard.tick(&cfg, 3000, &mut ops).fanqie_fg);
 }

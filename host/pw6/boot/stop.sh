@@ -169,7 +169,7 @@ fi
 awk '/\/data\/media\/0\/WeRead\/Fonts\// { m=$2; gsub(/\\040/, " ", m); print length(m), m }' /proc/mounts 2>/dev/null | sort -rn | while read -r _ m; do
     umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
 done
-# Unmount ALL WeRead/app tmpfs mounts under $SYS/data/data/com.tencent.weread.eink/* before unmounting $R/$SYS so umount never hits EBUSY
+# Drop WeRead and leftover pre-upgrade Fanqie host mounts before storage_umount.
 awk -v wr="$SYS/data/data/com.tencent.weread.eink/" -v fq="$SYS/data/data/com.dragon.read/" '$3 == "tmpfs" && (index($2, wr) == 1 || index($2, fq) == 1 || $2 ~ /\/files\/xlog$/) { print length($2), $2 }' /proc/mounts | sort -rn | while read -r _ m; do
     umount "$m" 2>/dev/null || umount -l "$m" 2>/dev/null || true
 done

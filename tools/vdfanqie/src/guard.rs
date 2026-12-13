@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, time::UNIX_EPOCH};
 use crate::manifest::{is_noise_thread, is_parasite_subprocess, is_ui_critical_thread, PACKAGE};
-use crate::procfs::{read_dragon_threads, read_mem_snapshot, scan_android_procs, ProcInfo, ThreadInfo};
+use crate::procfs::{read_dragon_threads, read_mem_snapshot, scan_android_procs, ThreadInfo};
 use crate::sys::{fadvise_willneed, SysOps, IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, SCHED_IDLE, SCHED_OTHER, SIGCONT, SIGKILL, SIGSTOP};
 #[derive(Debug, Clone)]
 pub struct GuardConfig {
@@ -55,9 +55,6 @@ fn is_touch_sprint(work_dir: &Path, now_ms: i64, sprint_ms: i64) -> bool {
 fn is_vdmemd_active(work_dir: &Path, proc_root: &Path) -> bool {
     fs::read_to_string(work_dir.join("vdmemd.pid")).ok().and_then(|s| s.trim().parse::<i32>().ok()).is_some_and(|pid| pid > 0 && proc_root.join(pid.to_string()).exists())
 }
-fn is_fanqie_foreground(work_dir: &Path, procs: &[ProcInfo]) -> bool {
-    fs::read_to_string(work_dir.join("appprof.pkg")).is_ok_and(|s| s.trim() == PACKAGE) || procs.iter().any(|p| p.cmdline == PACKAGE && p.oom_score_adj <= 100)
-}
 impl GuardState {
     pub fn new() -> Self { Self::default() }
     pub fn restore_all_threads(&mut self, ops: &mut dyn SysOps) { for (tid, (orig, _)) in self.boosted_threads.drain() { ops.set_sched(tid, SCHED_OTHER); ops.set_nice(tid, orig); ops.set_ioprio(tid, IOPRIO_CLASS_BE, 4); } }
@@ -93,7 +90,10 @@ impl GuardState {
         self.prev_pgmajfault = Some(mem.pgmajfault);
         let (touch_sprint, vdmemd_active) = (is_touch_sprint(&cfg.work_dir, now_ms, cfg.touch_sprint_ms), is_vdmemd_active(&cfg.work_dir, &cfg.proc_root));
         let (under_low, under_emerg, thrashing) = (mem.mem_available_kb > 0 && mem.mem_available_kb < cfg.low_mem_kb, mem.mem_available_kb > 0 && mem.mem_available_kb < cfg.emerg_mem_kb, pgmaj_delta >= cfg.pgmajfault_spike);
-        let fg_pkg = fs::read_to_string(cfg.work_dir.join("kfb/fg")).ok().or_else(|| fs::read_to_string(cfg.work_dir.join("appprof.pkg")).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let fg_pkg = ["kfb/fg", "appprof.pkg"].iter().find_map(|name| {
+            fs::read_to_string(cfg.work_dir.join(name)).ok()
+                .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+        });
         let is_real_proc = cfg.proc_root == Path::new("/proc");
         if is_real_proc && fg_pkg.as_deref().is_some_and(|s| s != PACKAGE) && vdmemd_active && self.last_full_scan_ms.is_some_and(|t| now_ms.saturating_sub(t) < 3_000) {
             if !self.boosted_threads.is_empty() { self.restore_all_threads(ops); }
@@ -123,7 +123,10 @@ impl GuardState {
         self.last_full_scan_ms = Some(now_ms); self.last_thread_scan_ms = Some(now_ms);
         self.cached_dragon_pid = procs.iter().find(|p| p.cmdline == PACKAGE).map(|p| p.pid);
         self.prev_touch_sprint = touch_sprint;
-        let fanqie_fg = is_fanqie_foreground(&cfg.work_dir, &procs);
+        let fanqie_fg = fg_pkg.as_deref().map_or_else(
+            || procs.iter().any(|p| p.cmdline == PACKAGE && p.oom_score_adj <= 100),
+            |pkg| pkg == PACKAGE,
+        );
         let alive: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
         self.frozen_pids.retain(|pid| alive.contains(pid)); self.seen_stopped.retain(|pid| alive.contains(pid)); self.demoted_parasites.retain(|pid| alive.contains(pid));
         if fanqie_fg {

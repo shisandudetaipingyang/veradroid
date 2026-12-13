@@ -22,12 +22,14 @@ grep -q 'KNOBS_PKG' android/packages/VeraHome/src/com/veradroid/home/AppDisplayA
 # list format: "<pkg> <range> @default=lowmem|on|off" or "<pkg> <range> <class>"; every package has exactly one default per range;
 # never the launcher / reader activities or the account / login parts (they are not services / receivers / providers we may touch)
 C=host/pw6/boot/appslim.conf
+ad=com.dragon.read.ad.openingscreenad.OpeningScreenADActivity
 bad=$(grep -v '^[[:space:]]*\(#\|$\)' $C | sed 's/[[:space:]]*#.*//' | while read -r p r c flag rest; do
     [ -n "$rest" ] && { echo "extra field: $p $c $flag $rest"; continue; }
     case "$flag" in (''|@lowmem) ;; (*) echo "bad flag: $p $c $flag"; continue ;; esac
     case "$p" in (''|*[!A-Za-z0-9._]*) echo "bad package: $p"; continue ;; esac
     case "$r" in ('*'|[0-9]*-|-[0-9]*|[0-9]*-[0-9]*|[0-9]*) ;; (*) echo "bad range: $p $r"; continue ;; esac
     case "$r" in (*[!0-9*-]*|*-*-*) echo "bad range: $p $r"; continue ;; esac
+    [ "$p $r $c $flag" = "com.dragon.read 56332 $ad " ] && continue
     case "$c" in (@default=lowmem|@default=on|@default=off) ;; (@*) echo "bad default: $p $c" ;;
         (*[!A-Za-z0-9._\$]*|'') echo "bad class: $p $c" ;;
         (*Activity|*.account.*|*Login*|*Authenticator*) echo "must not disable: $p $c" ;; esac
@@ -125,7 +127,8 @@ echo 'com.example.big u SLIM=1' > $T/w/kfb/appprof
 [ "$(state com.example.big com.example.big.LowMemOnly)" = 0 ] || fail "1 GB + SLIM=1: @lowmem LowMemOnly should stay enabled"
 # upgrade to a version with another list: old entries restored, new ones applied
 echo 250 > $T/pm/vc.com.example.big; pkgxml; rm -f $T/w/kfb/appprof
-( MEMKB=1000000 run 'appslim_all update' ) >/dev/null
+out=$(MEMKB=1000000 run 'appslim_all update')
+echo "$out" | grep -q '2 restored' || fail "mixed update lost restore records: $out"
 [ "$(state com.example.big com.example.big.PushService)" = 0 ] || fail "upgrade: old entry not restored"
 [ "$(state com.example.big com.example.big.NewPush)" = 2 ] || fail "upgrade: new list not applied (@default=on)"
 # APP_SLIM=0 / restore command: everything back
@@ -150,4 +153,15 @@ run 'appslim_all boot 0' >/dev/null; [ -d $T/w/appslim.lock ] && fail "lock left
 # watchdog: only when packages.xml changes and a listed package changed version
 touch $T/w/booted
 out=$(run 'appslim_tick; sleep 1; appslim_tick; wait')
+# Exercise the production version gate, including a mixed restore/disable update.
+grep '^com.dragon.read ' "$C" >> "$T/vd/boot/appslim.conf"
+echo "$ad" > "$T/pm/classes.com.dragon.read"
+echo 56332 > "$T/pm/vc.com.dragon.read"; pkgxml
+run 'appslim_apply com.dragon.read boot' >/dev/null
+[ "$(state com.dragon.read "$ad")" = 2 ] || fail "56332 ad splash still enabled"
+echo 56333 > "$T/pm/vc.com.dragon.read"; pkgxml
+run 'appslim_pm() { return 1; }; appslim_apply com.dragon.read update' >/dev/null
+grep -qF "$ad 0" "$T/sys/appslim/com.dragon.read.list" || fail "lost restore on missing PM reply"
+run 'appslim_apply com.dragon.read update' >/dev/null
+[ "$(state com.dragon.read "$ad")" = 0 ] || fail "ad exception leaked across versions"
 echo "appslim-test: ok"

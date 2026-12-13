@@ -81,10 +81,24 @@ pub fn match_thread_nice(comm: &str) -> Option<i32> {
     if nice15 { Some(15) } else { None }
 }
 pub fn is_wal_or_log_path(path: &str) -> bool { path.ends_with("-wal") || ["/log/", "/logs/", "/apm/", "/npth/", "/umeng/", "applog", "ttnet_log"].iter().any(|p| path.contains(p)) }
+// Zygote forks before setting the child's final process name. Cache by PID
+// and leave transitional names and failed reads uncached.
+fn classify_process(pid: i32, cmdline: &[u8]) -> i32 {
+    match cmdline.split(|&b| b == 0).next().unwrap_or_default() {
+        b"com.dragon.read" => pid,
+        b"" | b"zygote" | b"zygote64" | b"<pre-initialized>" => 0,
+        name if name.contains(&b'/') => 0,
+        _ => -pid,
+    }
+}
 fn is_fanqie_proc() -> bool {
-    let s = G_PROC_STATE.load(Ordering::Relaxed); if s != 0 { return s == 1; }
-    let ok = fs::read("/proc/self/cmdline").map(|b| b.split(|&x| x == 0).next().is_some_and(|c| c == b"com.dragon.read")).unwrap_or(false);
-    G_PROC_STATE.store(if ok { 1 } else { -1 }, Ordering::Relaxed); ok
+    let pid = unsafe { getpid() };
+    let cached = G_PROC_STATE.load(Ordering::Relaxed);
+    if cached.abs() == pid { return cached == pid; }
+    let Ok(cmdline) = fs::read("/proc/self/cmdline") else { return false };
+    let state = classify_process(pid, &cmdline);
+    G_PROC_STATE.store(state, Ordering::Relaxed);
+    state == pid
 }
 fn classify_thread_cached(tid: i32) -> Option<i32> {
     if tid <= 0 || tid >= (1 << 24) { return None; }
@@ -94,7 +108,6 @@ fn classify_thread_cached(tid: i32) -> Option<i32> {
     slot.store(((tid as u32) << 8) | match res { Some(19) => 1, Some(_) => 2, None => 3 }, Ordering::Relaxed); res
 }
 fn fanqie_tick() {
-    if !is_fanqie_proc() { return; }
     let now = mono_sec();
     if G_SKIA_TUNED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
         let mb = std::env::var("VDFANQIE_FONT_CACHE_MB").ok().and_then(|s| s.parse::<c_int>().ok()).unwrap_or(8).clamp(4, 32);
@@ -128,12 +141,17 @@ fn fastio_mode() -> i32 {
     }
     G_FASTIO_CACHED.load(Ordering::Relaxed)
 }
+fn skip_sync(mode: i32, fanqie: bool, syncfs: bool, low_value: impl FnOnce() -> bool) -> bool {
+    fanqie && (mode == 2 || (mode == 1 && !syncfs && low_value()))
+}
 unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym: &'static [u8], self_fn: *const c_void) -> c_int {
     let saved = *errno_ptr();
-    let skip = if is_syncfs { fastio_mode() != 0 } else {
-        fanqie_tick();
-        match fastio_mode() { 0 => false, 2 => true, _ => !is_fanqie_proc() || fs::read_link(format!("/proc/self/fd/{fd}")).ok().and_then(|p| p.to_str().map(is_wal_or_log_path)).unwrap_or(false) }
-    };
+    let fanqie = is_fanqie_proc();
+    if fanqie && !is_syncfs { fanqie_tick(); }
+    let skip = skip_sync(if fanqie { fastio_mode() } else { 0 }, fanqie, is_syncfs, || {
+        fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+            .and_then(|p| p.to_str().map(is_wal_or_log_path)).unwrap_or(false)
+    });
     if skip { if fd < 0 || fcntl(fd, F_GETFD) < 0 { *errno_ptr() = EBADF; return -1; } *errno_ptr() = saved; return 0; }
     let p = resolve_next(slot, sym, self_fn); if p.is_null() { *errno_ptr() = ENOSYS; return -1; } *errno_ptr() = saved;
     std::mem::transmute::<_, unsafe extern "C" fn(c_int) -> c_int>(p)(fd)
@@ -159,6 +177,21 @@ unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_specialization_and_sync_scope() {
+        for name in [b"zygote".as_slice(), b"zygote64", b"<pre-initialized>", b""] {
+            assert_eq!(classify_process(11, name), 0);
+        }
+        assert_eq!(classify_process(11, b"com.dragon.read\0arg"), 11);
+        assert_eq!(classify_process(12, b"com.dragon.read:push"), -12);
+        for mode in 0..=2 {
+            for syncfs in [false, true] {
+                assert!(!skip_sync(mode, false, syncfs, || true));
+                assert_eq!(skip_sync(mode, true, syncfs, || false), mode == 2);
+                assert_eq!(skip_sync(mode, true, syncfs, || true), mode == 2 || (mode == 1 && !syncfs));
+            }
+        }
+    }
     #[test] fn test_atomic_tid_cache_roundtrip() {
         G_TID_PRIO_CACHE[7 & TID_CACHE_MASK].store((7 << 8) | 1, Ordering::Relaxed); assert_eq!(classify_thread_cached(7), Some(19));
         G_TID_PRIO_CACHE[8 & TID_CACHE_MASK].store((8 << 8) | 3, Ordering::Relaxed); assert_eq!(classify_thread_cached(8), None);

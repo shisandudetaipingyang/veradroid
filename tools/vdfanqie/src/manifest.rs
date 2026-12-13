@@ -6,7 +6,9 @@ pub const DISPLAY_PROFILE: &str = "KFB_SMOOTH=2;KFB_FLASH=12;OEC_FLING=1;OEC_SMO
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentSpec { pub name: &'static str, pub process: &'static str, pub kind: &'static str, pub reason: &'static str }
 macro_rules! cs { ($($n:literal, $p:literal, $k:literal, $r:literal;)*) => { &[$(ComponentSpec { name: $n, process: $p, kind: $k, reason: $r }),*] }; }
-    pub const SLIM_COMPONENTS: &[ComponentSpec] = cs! { "com.ss.android.message.NotifyService", ":push", "service", "ByteDance push daemon";
+    pub const SLIM_COMPONENTS: &[ComponentSpec] = cs! {
+    "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity", "<main>", "activity", "Warm-resume ad splash";
+    "com.ss.android.message.NotifyService", ":push", "service", "ByteDance push daemon";
     "com.ss.android.message.log.LogService", ":push", "service", "Push log upload"; "com.bytedance.push.alliance.partner.Provider4", ":push", "provider", "Push alliance wake"; "com.ss.android.newmedia.redbadge.RedBadgePushProcessService", ":push", "service", "Launcher red-badge service"; "com.bytedance.common.process.service.CrossProcessServiceForPush", ":push", "service", "Cross-process push IPC";
     "com.bytedance.common.wschannel.server.WsChannelService", ":push", "service", "Push WebSocket keepalive"; "com.taobao.agoo.AgooCommondReceiver", ":pushservice", "receiver", "Umeng/Agoo push receiver"; "com.bytedance.common.process.service.CrossProcessServiceForPushService", ":pushservice", "service", "Cross-process pushservice IPC"; "com.xiaomi.push.service.XMPushService", ":pushservice", "service", "Xiaomi push service";
     "com.xiaomi.push.service.XMJobService", ":pushservice", "service", "Xiaomi push job"; "com.xiaomi.push.service.receivers.PingReceiver", ":pushservice", "receiver", "Xiaomi push heartbeat"; "com.taobao.accs.ChannelService", ":pushservice", "service", "ACCS channel daemon"; "com.taobao.accs.EventReceiver", ":pushservice", "receiver", "ACCS event receiver";
@@ -44,7 +46,7 @@ pub fn emit_appslim_block() -> String {
     use std::fmt::Write;
     let mut out = String::from(concat!(
         "# ---- 番茄免费小说 5.6.3.32（56332）----\n",
-        "# 9 DEX / 68.2 MB：停用 :push / :pushservice / :smp 与主进程小部件、厂商推送、Mira 保活（共 62 项），\n",
+        "# 9 DEX / 68.2 MB：停用 :push / :pushservice / :smp 与主进程小部件、厂商推送、Mira 保活及开屏广告（共 63 项），\n",
         "# 保留主进程 ContentProvider、:downloader、:sandboxed_process* 与 :privileged_process*，确保书城、阅读与登录正常。\n",
         "com.dragon.read 56332 @default=on\n"
     ));

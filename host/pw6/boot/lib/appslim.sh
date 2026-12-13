@@ -67,7 +67,7 @@ appslim_apply() {
     [ -f "$as_l" ] && as_lf="$as_l" || as_lf=/dev/null
     as_ops=$(awk -v want="$as_want" -v cur="$as_cur" -v pre_f="$as_l.pre" '
         BEGIN{n=split(want,w,"\n");for(i=1;i<=n;i++)if(w[i]!="")W[w[i]]=1}
-        $1!=""&&!seen[$1]++{if($1 in W){K[$1]=$2;print $1,$2>pre_f}else print "s "$1" "($2=="1"?"1":"0")}
+        $1!=""&&!seen[$1]++{print $1,$2>pre_f;if($1 in W)K[$1]=$2;else print "s "$1" "($2=="1"?"1":"0")}
         END{n=split(cur,c,"\n");for(i=1;i<=n;i++){split(c[i],a," ");if(a[2]=="00000000"&&(a[3]+0)!=2){print "s "a[1]" 2";if(!(a[1] in K)&&!seen[a[1]]++)print a[1],((a[3]+0)==1?1:0)>pre_f}};close(pre_f)}
     ' "$as_lf" 2>/dev/null)
     as_out=; if [ -n "$as_ops" ]; then [ -s "$as_l.pre" ] && mv -f "$as_l.pre" "$as_l" || rm -f "$as_l.pre"; as_out=$(printf '%s\n' "$as_ops" | appslim_pm "$as_p"); else rm -f "$as_l.pre"; fi
@@ -77,7 +77,7 @@ appslim_apply() {
             n=split(cur,c,"\n");for(i=1;i<=n;i++){split(c[i],a," ");if(a[2]=="00000000"&&(a[3]+0)!=2)NV[a[1]]=((a[3]+0)==1?1:0)}
             n=split(out,o,"\n");for(i=1;i<=n;i++){split(o[i],a," ");if(a[1]!="")ST[a[1]]=a[2]}}
         $1!=""&&!seen[$1]++{if($1 in W){if(!($1 in NV)||(ST[$1]=="00000000"||ST[$1]=="")){print $1,$2>out_f;if($1 in NV&&ST[$1]=="00000000")nd++;tot++}else if(($1 in NV)&&ST[$1]!="")miss++}
-            else{st=($1 in ST)?ST[$1]:"00000000";if(st=="00000000")nr++;else if(st!="fffffffd"&&st!="ffffffff"){print $1,$2>out_f;tot++}}}
+            else{st=($1 in ST)?ST[$1]:"err";if(st=="00000000")nr++;else if(st!="fffffffd"&&st!="ffffffff"){print $1,$2>out_f;tot++}}}
         END{close(out_f);printf "%d %d %d %d\n",tot+0,nd+0,nr+0,miss+0}
     ' "$as_lf" 2>/dev/null)
     [ -s "$as_l.tmp" ] && mv -f "$as_l.tmp" "$as_l" || rm -f "$as_l.tmp" "$as_l"

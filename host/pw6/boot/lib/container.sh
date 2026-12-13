@@ -784,6 +784,25 @@ binder_repair() {
     return 1
 }
 
+# Mount on Android's side of the non-recursive /data bind. These mounts
+# disappear with the namespace (chroot stop unmounts everything under $R).
+fanqie_tmpfs_guard() (
+    base="$R/data/data/com.dragon.read"
+    [ -d "$base" ] && [ ! -L "$base" ] || exit 0
+    uid=$(stat -c %u "$base") && gid=$(stat -c %g "$base") || exit 0
+    for rel in files/npth files/applog cache/ttnet cache/gecko; do
+        parent="$base/${rel%/*}"
+        dir="$base/$rel"
+        [ ! -L "$parent" ] && [ ! -L "$dir" ] || continue
+        for path in "$parent" "$dir"; do
+            [ -d "$path" ] || { mkdir -m 0770 "$path" && chown "$uid:$gid" "$path"; } || continue 2
+        done
+        awk -v d="$dir" '$2 == d { found=1 } END { exit !found }' /proc/mounts && continue
+        mount -t tmpfs -o "nosuid,nodev,size=24m,mode=0770,uid=$uid,gid=$gid" tmpfs "$dir" ||
+            echo "veradroid: cannot mount tmpfs on $dir" >&2
+    done
+)
+
 # 在新命名空间里执行（由 veradroid.sh --in-ns 调用）
 run_in_ns() {
     TOUCH=$1 KEYS=$2 PTKEYS=$3
@@ -904,7 +923,8 @@ run_in_ns() {
         touch $R/opt/fbink; mount --bind "$FBINK" $R/opt/fbink
         mount --bind /usr/java/lib/fonts $R/fonts
     else
-        mkdir -p $SYS/data && mount --bind $SYS/data $R/data && mount -o remount,bind,nosuid,nodev,noatime $R/data
+        mkdir -p $SYS/data && mount --bind $SYS/data $R/data && mount -o remount,bind,nosuid,nodev,noatime $R/data || exit 1
+        fanqie_tmpfs_guard
         mkdir -p $R/data/cache                       # 根里的 /cache 是指向 /data/cache 的符号链接
         # 存储：Android 里的 /sdcard 和 /storage/emulated/0 都指向 data/media/0（没有 sdcard 守护进程，直接绑）；
         # Kindle 自己的书库（documents）也绑进来，传书网页上传到“Kindle 书库”就直接出现在 Kindle 里。
