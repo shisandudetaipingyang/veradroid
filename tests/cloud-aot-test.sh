@@ -167,4 +167,91 @@ PATH="$T/bin:$PATH" R="$T/r" SYS="$T/sys" W="$T/w" APP_AOT_CLOUD=1 sh -c '
 ' >/dev/null || fail "T10: aot-index.url file discovery failed"
 cmp -s "$T/src/fanqie.odex" "$T/sys/data/app/com.dragon.read-1/oat/arm/base.odex" || fail "T10: fanqie odex mismatch"
 
-echo "cloud-aot-test: ok (10/10)"
+# T11: simulate SSH locally, including replacing and restoring the reference profile.
+export T
+ref="$T/sys/data/misc/profiles/ref/com.dragon.read"
+mkdir -p "$ref" "$T/sys/data/data/com.dragon.read"
+printf old > "$ref/primary.prof"
+printf 'pro\000001\000TEST' > "$T/primary.prof"
+cat > "$T/bin/remote" <<'EOF'
+#!/bin/sh
+cmd=$(printf '%s\n' "$1" | sed "s|/mnt/base-us/veradroid/boot/ashell.sh|$T/bin/ashell|g;s|/mnt/base-us/system/veradroid/rootfs|$T/r|g;s|/mnt/base-us/system/veradroid|$T/sys|g")
+sh -c "$cmd"
+EOF
+chmod +x "$T/bin/remote"
+cat > "$T/bin/ashell" <<'EOF'
+case "$1" in
+    "am force-stop "*) exit 0 ;;
+    *"compile --check-prof false -m speed-profile -f com.dragon.read")
+        cmp primary.prof "$T/primary.prof" || exit 1
+        [ -z "$FAIL_COMPILE" ] || exit 1
+        printf 'oat\000compiler-filter\000speed-profile\000' > "$T/sys/data/app/com.dragon.read-1/oat/arm/base.odex" ;;
+    *) exit 1 ;;
+esac
+EOF
+harvest() {
+    sh tools/cloud-aot.sh harvest --pkg com.dragon.read --ssh-cmd "$T/bin/remote" \
+        --base-url "$BASE_URL" --out-dir "$T/repo" --tag fanqie-56332 --filter speed-profile "$@"
+}
+if harvest --no-compile >/dev/null 2>&1; then fail "accepted speed as PGO"; fi
+if harvest --profile "$T/src/fanqie.apk" >/dev/null 2>&1; then fail "accepted non-profile"; fi
+if FAIL_COMPILE=1 harvest --profile "$T/primary.prof" >/dev/null 2>&1; then fail "compile failure ignored"; fi
+[ "$(cat "$ref/primary.prof")" = old ] || fail "lost profile on failure"
+harvest --profile "$T/primary.prof" >/dev/null
+[ "$(cat "$ref/primary.prof")" = old ] || fail "lost profile on success"
+harvest --no-compile >/dev/null
+sh tools/cloud-aot.sh verify --index "$T/repo/aot-index.json" --dir "$T/repo"
+grep -q '"compiler_filter": "speed-profile"' "$T/repo/aot-index.json" || fail "missing PGO metadata"
+
+# T12: explicitly migrate full speed to PGO and retain odex-only PGO on boot.
+oat="$T/sys/data/app/com.dragon.read-1/oat/arm"
+cp "$T/src/fanqie.odex" "$oat/base.odex"
+rm -f "$T/w/aot-index.json"
+APP_COMPILE=speed-profile run_aot com.dragon.read >/dev/null
+grep -aq speed-profile "$oat/base.odex" || fail "PGO migration"
+: > "$T/sha_calls"
+run_aot com.dragon.read >/dev/null
+[ ! -s "$T/sha_calls" ] || fail "PGO without app image fetched twice"
+
+# T13: no full-speed recompile; never read a huge sparse odex.
+for h in pw6 k49 legacy; do (
+    W="$T/w/$h"; SYS="$T/sys"; LOG="$T/log"; X="$T"
+    mkdir -p "$W"
+    . "host/$h/boot/lib/compile.sh"
+    app_dir() { echo "$1-1"; }
+    [ "$(APP_COMPILE=speed-profile compile_mode)" = speed-profile ] || fail "$h filter"
+    [ "$(compile_pkg_mode com.dragon.read speed)" = speed-profile ] || fail "$h PGO retention"
+    odex_filter() { echo interpret-only; }
+    compile_low_big() { return 1; }
+    compile_timed_out() { return 1; }
+    compile_has_profile() { return 1; }
+    [ "$(compile_pkg_mode com.dragon.read speed)" = interpret-only ] || fail "$h missing profile"
+    compile_has_profile() { return 0; }
+    [ "$(compile_pkg_mode com.dragon.read speed)" = speed-profile ] || fail "$h local PGO"
+    [ "$h" != legacy ] || exit 0
+    SYS="$T/prefault"
+    for mb in 70 218; do
+        dir="$SYS/data/app/test-$mb/oat/arm"
+        mkdir -p "$dir"; truncate -s "${mb}M" "$dir/base.odex"
+    done
+    lowmem_ram() { return 1; }
+    alive() { return 1; }
+    mem_avail_mb() { echo 500; }
+    pgrep() { return 1; }
+    ionice() { echo "$*" >> "$W/reads"; }
+    t() { :; }
+    compile_prefault
+    wait
+    grep -q test-70 "$W/reads" || fail "$h skipped normal prefault"
+    if grep -q test-218 "$W/reads"; then fail "$h oversized prefault"; fi
+); done
+# T14: an odex-only -2 build can be the sole published artifact.
+sh tools/cloud-aot.sh package --pkg com.example.pgo --apk "$T/src/fanqie.apk" \
+    --boot-art "$T/r/system/framework/arm/boot.art" --odex "$oat/base.odex" --filter speed-profile \
+    --out-dir "$T/repo" --base-url "$BASE_URL" --install-dir 2 >/dev/null
+mkdir -p "$T/sys/data/app/com.example.pgo-2"
+cp "$T/src/fanqie.apk" "$T/sys/data/app/com.example.pgo-2/base.apk"
+rm -f "$T/w/aot-index.json"
+run_aot com.example.pgo >/dev/null || fail "standalone -2 PGO"
+cmp "$oat/base.odex" "$T/sys/data/app/com.example.pgo-2/oat/arm/base.odex"
+echo "cloud-aot-test: ok (14/14)"

@@ -9,7 +9,7 @@
 #   state=idle|running|waiting|paused   pkg=<正在编的包>   index=<第几个>   total=<这一批共几个>
 #   reason=battery|memory|frozen|off|foreground|busy（waiting / paused 时）；foreground / busy 时 reason 直接是中文（老桌面原样显示），机器读 code=   last=<包> ok|fail <秒>
 #   msg=<给用户看的一句话>（有就直接显示；老桌面不认 foreground / busy，新桌面优先用它）
-# 设置 APP_COMPILE=auto|speed|off（settings.sh）：auto = 957 MB 的机型 speed，512 MB 机型见 compile_mode。
+# 设置 APP_COMPILE=auto|speed|speed-profile|off（settings.sh）：auto = 957 MB 的机型 speed，512 MB 机型见 compile_mode。
 #
 # 什么时候编（0.89 用户诊断：系统更新后微信读书的 odex 失效，宿主在用户正读书时给微信读书本身重编 357 秒——dex2oat 173 MB
 # + 微信读书 221 MB，MemAvailable 掉到 zram 换页、system_server lowmem、微信读书的 :seg 服务 ANR、WindowManager 锁等了 8.9 秒）：
@@ -70,6 +70,7 @@ data_pkgs() {
 compile_mode() {
     case "${APP_COMPILE:-auto}" in
         off) echo "" ;;
+        speed-profile) echo speed-profile ;;
         speed) echo speed ;;
         # auto：机型文件可以给更省的过滤器（COMPILE_FILTER=space / interpret-only：单核 A9 + 512 MB 上 speed 编大应用
         # 要很久、dex2oat 占 150–250 MB）
@@ -137,6 +138,8 @@ compile_low_big() {
 compile_is_weread() { case "$1" in com.tencent.weread.eink|com.tencent.weread) return 0 ;; esac; return 1; }
 compile_light_filter() { if compile_low_big "$1"; then echo verify-at-runtime; else echo interpret-only; fi; }
 compile_pkg_mode() { # pkg mode
+    # Cloud PGO remains valid without a local profile, including on low-RAM models.
+    if [ "$2" = speed ] && [ "$(odex_filter "$1")" = speed-profile ]; then echo speed-profile; return 0; fi
     if [ "$2" = speed ] && compile_low_big "$1"; then
         if compile_is_weread "$1"; then
             if compile_has_profile "$1" && ! compile_timed_out "$1" speed-profile; then echo speed-profile; return 0; fi
@@ -144,7 +147,7 @@ compile_pkg_mode() { # pkg mode
         fi
         echo verify-at-runtime; return 0
     fi
-    [ "$2" = speed ] && compile_big "$1" || { echo "$2"; return 0; }
+    [ "$2" = speed ] && { [ "$1" = com.dragon.read ] || compile_big "$1"; } || { echo "$2"; return 0; }
     if compile_has_profile "$1" && ! compile_timed_out "$1" speed-profile; then echo speed-profile; else echo interpret-only; fi
 }
 # 这个包要不要编（$2=force 时只要装着就编；stale 绕过 odex_filter 检查，但仍尊重同版本的 crash / fail 上限）

@@ -137,7 +137,7 @@ fn write_proc(
 #[test]
 fn prop_only_versioned_ad_activity_and_no_auth_disabled() {
     const AD: &str = "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity";
-    assert_eq!(SLIM_COMPONENTS.len(), 63);
+    assert_eq!(SLIM_COMPONENTS.len(), 68);
     assert_eq!(SLIM_COMPONENTS.iter().filter(|c| c.kind == "activity").map(|c| c.name).collect::<Vec<_>>(), [AD]);
     for c in SLIM_COMPONENTS {
         assert!(c.name == AD || !c.name.ends_with("Activity"), "Activity forbidden: {}", c.name);
@@ -399,8 +399,8 @@ fn prop_domain_suffix_boundary() {
 #[test]
 fn prop_shim_thread_nice_and_wal_paths() {
     let mut rng = Xorshift64::new(0x7777_8888_9999_aaaa);
-    let n19 = ["apm_net", "NPTH-Worker", "UmengUpload", "PangleInit", "CSJ_Log"];
-    let n15 = ["TinkerLoader", "gecko-io", "push_hb", "log_writer", "tracker_0"];
+    let n19 = ["apm_net", "NPTH-Worker", "UmengUpload", "PangleInit", "CSJ_Log", "gecko-io"];
+    let n15 = ["TinkerLoader", "push_hb", "log_writer", "tracker_0"];
     let normal = ["RenderThread", "OkHttp Dispatcher", "fanqie-decode", "UIThread", "main"];
 
     for _ in 0..1_000 {
@@ -704,7 +704,7 @@ fn prop_vdmemd_coexistence_skips_3rd_party_freeze_and_kill() {
 fn prop_bug_no_in_process_sched_idle_and_ui_wins_over_noise() {
     let tmp = TempDir::new("no_sched_idle");
     let mut rng = Xorshift64::new(0x7777_8888_9999_AAAA);
-    let noise_names = ["LogReaper", "looper_monitor", "MonitorExecutor3", "TuringVerifyThread", "apm_upload", "NPTH-Dump", "UmengWorker", "gecko-io"];
+    let noise_names = ["TTAdSdk", "AdPlugin", "TTNet-Log", "Pangolin", "LogReaper", "looper_monitor", "MonitorExecutor3", "TuringVerifyThread", "apm_upload", "NPTH-Dump", "UmengWorker", "gecko-io"];
     for i in 0..500 {
         let dir = tmp.0.join(format!("c{i}"));
         let proc_root = dir.join("proc");
@@ -735,6 +735,10 @@ fn prop_bug_no_in_process_sched_idle_and_ui_wins_over_noise() {
             if tid == pid || tid == pid + 1 || tid == pid + 2 {
                 assert!(nice <= -8, "INV-4: UI-critical tid={tid} demoted to {nice}");
             }
+        }
+        for tid in pid+10..pid+14 {
+            assert!(ops.nice_calls.contains(&(tid, 19)));
+            assert!(ops.ioprio_calls.contains(&(tid, vdfanqie::sys::IOPRIO_CLASS_IDLE, 0)));
         }
         // Steady-state tick must be idempotent (0 redundant syscalls)
         ops.nice_calls.clear(); ops.sched_calls.clear(); ops.ioprio_calls.clear(); ops.signals.clear();
@@ -867,6 +871,8 @@ fn prop_prefault_fanqie_safe_and_counts() {
     fs::write(tmp.0.join("lib/arm/libtest.so"), b"so").unwrap();
     fs::write(tmp.0.join("lib/arm/readme.txt"), b"txt").unwrap();
     assert_eq!(vdfanqie::guard::prefault_fanqie(&tmp.0), 4);
+    fs::File::create(tmp.0.join("oat/arm/base.odex")).unwrap().set_len(218 * 1024 * 1024).unwrap();
+    assert_eq!(vdfanqie::guard::prefault_fanqie(&tmp.0), 3);
 }
 
 #[test]
@@ -889,4 +895,38 @@ fn foreground_signal_wins_over_stale_profile_and_oom_adj() {
     assert!(ops.nice_calls.contains(&(1000, 0)));
     fs::write(&fg, "").unwrap();
     assert!(guard.tick(&cfg, 3000, &mut ops).fanqie_fg);
+}
+
+#[test]
+fn ad_prefixes_leave_shared_workers_alone() {
+    for name in ["TTAdSdk-init", "Pangolin", "ttnet_log", "TTNet-Metrics", "AdPlugin", "OpenAdSDK", "Gecko-io"] {
+        for comm in [name.to_lowercase(), name.to_uppercase()] {
+            assert!(is_noise_thread(&comm));
+            assert_eq!(match_thread_nice(&comm), Some(19));
+        }
+    }
+    for name in ["TTNet", "TTNet-IO", "ChapterDownload", "PluginLoader", "ReaderThread", "Search", "Login"] {
+        assert!(!is_noise_thread(name));
+        assert_eq!(match_thread_nice(name), None);
+    }
+}
+
+#[test]
+fn shim_status_reads_only_live_main_namespace() {
+    let tmp = TempDir::new("shim");
+    write_mem(&tmp.0, 300_000, 0);
+    write_proc(&tmp.0, 4321, 10010, PACKAGE, 0, 'S', 123, &[]);
+    let path = tmp.0.join("4321/root/data/data/com.dragon.read/cache/ttnet/vdfanqie_shim.status");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_vdfanqie"))
+            .args(["status", "--proc-root"]).arg(&tmp.0).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(status().contains("shim: unavailable"));
+    fs::write(&path, "pid=1234 dns_hits=999\n").unwrap();
+    assert!(!status().contains("999"));
+    fs::write(&path, "pid=4321 dns_hits=42\n").unwrap();
+    assert!(status().contains("shim: pid=4321 dns_hits=42"));
 }

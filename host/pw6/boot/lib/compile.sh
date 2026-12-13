@@ -11,7 +11,7 @@
 #   msg=<给用户看的一句话>（有就直接显示；老桌面不认 foreground / busy，新桌面优先用它）
 #   code=starting|nothing|queued|install|frozen|battery|busy|memory|running|foreground|aot（机器读：现在在等什么）
 #   manual=1（用户点了“立即优化”，见 compile_manual）  time=<写这一行的时间，秒>
-# 设置 APP_COMPILE=auto|speed|off（settings.sh）：auto = 957 MB 的机型 speed，512 MB 机型见 compile_mode。
+# 设置 APP_COMPILE=auto|speed|speed-profile|off（settings.sh）：auto = 957 MB 的机型 speed，512 MB 机型见 compile_mode。
 #
 # 什么时候编（0.89 用户诊断：系统更新后微信读书的 odex 失效，宿主在用户正读书时给微信读书本身重编 357 秒——dex2oat 173 MB
 # + 微信读书 221 MB，MemAvailable 掉到 zram 换页、system_server lowmem、微信读书的 :seg 服务 ANR、WindowManager 锁等了 8.9 秒）：
@@ -72,6 +72,7 @@ data_pkgs() {
 compile_mode() {
     case "${APP_COMPILE:-auto}" in
         off) echo "" ;;
+        speed-profile) echo speed-profile ;;
         speed|auto) echo speed ;;
         *) echo speed ;;
     esac
@@ -166,6 +167,8 @@ compile_low_big() {
 compile_is_weread() { case "$1" in com.tencent.weread.eink|com.tencent.weread) return 0 ;; esac; return 1; }
 compile_light_filter() { if compile_low_big "$1"; then echo verify-at-runtime; else echo interpret-only; fi; }
 compile_pkg_mode() { # pkg mode
+    # Cloud PGO remains valid without a local profile, including on low-RAM models.
+    if [ "$2" = speed ] && [ "$(odex_filter "$1")" = speed-profile ]; then echo speed-profile; return 0; fi
     if [ "$2" = speed ] && compile_low_big "$1"; then
         if compile_is_weread "$1"; then
             if compile_has_profile "$1" && ! compile_timed_out "$1" speed-profile; then echo speed-profile; return 0; fi
@@ -173,7 +176,7 @@ compile_pkg_mode() { # pkg mode
         fi
         echo verify-at-runtime; return 0
     fi
-    [ "$2" = speed ] && compile_big "$1" || { echo "$2"; return 0; }
+    [ "$2" = speed ] && { [ "$1" = com.dragon.read ] || compile_big "$1"; } || { echo "$2"; return 0; }
     if compile_has_profile "$1" && ! compile_timed_out "$1" speed-profile; then echo speed-profile; else echo interpret-only; fi
 }
 # 前台有应用（不是桌面）：大应用不编、编着就停
@@ -191,7 +194,7 @@ compile_rec() { # pkg dir result [filter]（给了 filter 只算这个过滤器�
 compile_needed() { # pkg [force|stale]
     app_dir "$1" >/dev/null || return 1
     [ "$2" = force ] && return 0
-    cn_m=$(compile_pkg_mode "$1" speed)
+    cn_m=$(compile_pkg_mode "$1" "$(compile_mode)")
     [ "$2" = stale ] || { compile_done_filter "$(odex_filter "$1")" "$cn_m" && return 1; }
     # 同一个安装 dex2oat 崩溃过（SIGSEGV/SIGABRT，如加固包）或失败过两次就不再自动试（命令 compile <包> 仍然会强制编）。
     # 超时只挡同一个过滤器：大应用 speed 超时以后改编 speed-profile
@@ -303,7 +306,10 @@ compile_prefault() {
             [ -f "$o" ] || continue
             pd=${o#$SYS/data/app/}; pd=$W/prefault.d/${pd%%/*}
             [ -f "$pd" ] && continue
-            kb=$(du -k "$o" 2>/dev/null | cut -f1)
+            # Check logical size before reading (also handles sparse odexes).
+            bytes=$(stat -c %s "$o" 2>/dev/null) || continue
+            [ "$bytes" -le $(( ${APP_PREFAULT_MAX_MB:-96} * 1048576 )) ] || { : > "$pd"; continue; }
+            kb=$((bytes / 1024))
             [ "${kb:-0}" -ge $(( ${APP_PREFAULT_MB:-64} * 1024 )) ] || { : > "$pd"; continue; }
             [ "$(mem_avail_mb)" -ge 400 ] || exit 0
             [ -f $W/frozen ] || [ -f $W/saver_frozen ] && exit 0

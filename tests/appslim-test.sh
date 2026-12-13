@@ -155,13 +155,16 @@ touch $T/w/booted
 out=$(run 'appslim_tick; sleep 1; appslim_tick; wait')
 # Exercise the production version gate, including a mixed restore/disable update.
 grep '^com.dragon.read ' "$C" >> "$T/vd/boot/appslim.conf"
-echo "$ad" > "$T/pm/classes.com.dragon.read"
+push=com.dragon.read.push.PushMessageHandler
+printf '%s\n' "$ad" "$push" > "$T/pm/classes.com.dragon.read"
 echo 56332 > "$T/pm/vc.com.dragon.read"; pkgxml
 run 'appslim_apply com.dragon.read boot' >/dev/null
 [ "$(state com.dragon.read "$ad")" = 2 ] || fail "56332 ad splash still enabled"
+[ "$(state com.dragon.read "$push")" = 2 ] || fail "push service still enabled"
 echo 56333 > "$T/pm/vc.com.dragon.read"; pkgxml
 run 'appslim_pm() { return 1; }; appslim_apply com.dragon.read update' >/dev/null
 grep -qF "$ad 0" "$T/sys/appslim/com.dragon.read.list" || fail "lost restore on missing PM reply"
 run 'appslim_apply com.dragon.read update' >/dev/null
 [ "$(state com.dragon.read "$ad")" = 0 ] || fail "ad exception leaked across versions"
+[ "$(state com.dragon.read "$push")" = 0 ] || fail "push service leaked across versions"
 echo "appslim-test: ok"

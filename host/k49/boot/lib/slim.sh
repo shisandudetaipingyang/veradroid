@@ -216,7 +216,8 @@ slim_seed_aot() {
             _sa_cur_flt=$(dd if="$_sa_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
         fi
         case "$_sa_cur_flt" in
-            speed-profile|speed|everything|space)
+            speed-profile) continue ;;
+            speed|everything|space)
                 if [ "${_sa_cur_sz:-0}" -ge "${_sa_src_sz:-1}" ] 2>/dev/null && [ -s "$_sa_oat/base.art" ]; then
                     continue
                 fi ;;
@@ -306,13 +307,13 @@ aot_fetch_pkg() { # pkg
         *) t "aot: skip $_af_pkg (install dir ${_af_app##*/} is not -1 / -2, fallback local dex2oat)"; return 1 ;;
     esac
 
-    # Fast skip if already compiled: speed/everything/space need non-empty base.odex; speed-profile also expects base.art
+    # Fast skip if already compiled: speed/everything/space need non-empty base.odex; ART app images are optional for PGO too
     _af_oat="$_af_app/oat/arm"
     if [ -s "$_af_oat/base.odex" ]; then
         _af_cur_flt=$(dd if="$_af_oat/base.odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}')
         case "$_af_cur_flt" in
-            speed|everything|space) return 0 ;;
-            speed-profile) [ -s "$_af_oat/base.art" ] && return 0 ;;
+            speed-profile) return 0 ;;
+            speed|everything|space) [ "${APP_COMPILE:-auto}" = speed-profile ] || return 0 ;;
         esac
     fi
 
@@ -369,7 +370,7 @@ aot_fetch_pkg() { # pkg
     fi
 
     # Parse matching entry from aot-index.json (pure awk, zero jq/python dependency)
-    _af_row=$(awk -v p="$_af_pkg" -v a="$_af_apk_sha" -v b="$_af_boot_sha" '
+    _af_row=$(awk -v dn="$_af_dn" -v p="$_af_pkg" -v a="$_af_apk_sha" -v b="$_af_boot_sha" '
         function sv(s, k) {
             if (match(s, "\"" k "\"[[:space:]]*:[[:space:]]*\"[^\"]*\"")) {
                 v = substr(s, RSTART, RLENGTH)
@@ -388,14 +389,18 @@ aot_fetch_pkg() { # pkg
             return "0"
         }
         function flush() {
+            if (dn == 2 && u2 != "" && s2 != "") {
+                eu = u2; es = s2
+                if (o2 != "") { eo = o2; er = r2 }
+            }
             if (ep == p && ea == a && eb == b && eu != "" && es != "") {
                 print eu, tolower(es), eo, er, (et == "" ? "-" : et), (u2 == "" ? "-" : u2), (s2 == "" ? "-" : tolower(s2))
                 found = 1
                 exit 0
             }
-            ep = ""; ea = ""; eb = ""; eu = ""; es = ""; eo = "0"; er = "0"; et = ""; u2 = ""; s2 = ""
+            ep = ""; ea = ""; eb = ""; eu = ""; es = ""; eo = "0"; er = "0"; et = ""; u2 = ""; s2 = ""; o2 = ""; r2 = "0"
         }
-        /\{/ { ep = ""; ea = ""; eb = ""; eu = ""; es = ""; eo = "0"; er = "0"; et = ""; u2 = ""; s2 = "" }
+        /\{/ { ep = ""; ea = ""; eb = ""; eu = ""; es = ""; eo = "0"; er = "0"; et = ""; u2 = ""; s2 = ""; o2 = ""; r2 = "0" }
         /"pkg"/            { v = sv($0, "pkg");            if (v != "") ep = v }
         /"apk_sha256"/     { v = sv($0, "apk_sha256");     if (v != "") ea = tolower(v) }
         /"bootart_sha256"/ { v = sv($0, "bootart_sha256"); if (v != "") eb = tolower(v) }
@@ -404,6 +409,8 @@ aot_fetch_pkg() { # pkg
         /"odex_size"/      { v = nv($0, "odex_size");      if (v != "0") eo = v }
         /"art_size"/       { v = nv($0, "art_size");       if (v != "0") er = v }
         /"tag"/            { v = sv($0, "tag");            if (v != "") et = v }
+        /"odex_size_d2"/   { o2 = nv($0, "odex_size_d2") }
+        /"art_size_d2"/    { r2 = nv($0, "art_size_d2") }
         /"url_d2"/         { v = sv($0, "url_d2");         if (v != "") u2 = v }
         /"sha256_d2"/      { v = sv($0, "sha256_d2");      if (v != "") s2 = v }
         /\}/ { flush() }
@@ -477,6 +484,10 @@ aot_fetch_pkg() { # pkg
         rm -rf "$_af_ext" 2>/dev/null || true
         t "aot: incomplete tarball for $_af_pkg"
         return 1
+    fi
+    if [ "${APP_COMPILE:-auto}" = speed-profile ]; then
+        _af_filter=$(dd if="$_af_odex" bs=4096 count=4 2>/dev/null | tr '\0' '\n' | sed -n '/^compiler-filter$/{n;p;q;}')
+        [ "$_af_filter" = speed-profile ] || { rm -rf "$_af_ext"; return 1; }
     fi
     _af_m_apk=""; _af_m_boot=""; _af_m_art_sz="0"
     while IFS='=' read -r _af_k _af_v || [ -n "$_af_k" ]; do

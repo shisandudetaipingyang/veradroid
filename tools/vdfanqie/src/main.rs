@@ -22,6 +22,15 @@ fn cmd_status(cfg: &GuardConfig) -> i32 {
     let mut found = 0usize;
     for p in procs.iter().filter(|p| p.cmdline.starts_with(PACKAGE)) {
         found += 1;
+        if p.cmdline == PACKAGE {
+            // Follow the app mount namespace so tmpfs is visible from the host.
+            let path = cfg.proc_root.join(format!("{}/root{}", p.pid, vdfanqie_shim::STATUS_PATH));
+            let mut buf = [0; 256];
+            let line = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut buf)).ok()
+                .and_then(|n| std::str::from_utf8(&buf[..n]).ok()).map(str::trim)
+                .filter(|s| s.starts_with(&format!("pid={} ", p.pid)) && !s.contains(char::is_control));
+            println!("  shim: {}", line.unwrap_or("unavailable"));
+        }
         let kind = if p.cmdline == PACKAGE { "main" } else if is_parasite_subprocess(&p.cmdline) { "parasite" } else { "subproc" };
         println!("  pid={} uid={} adj={} state={} rss={}kB kind={} cmd={}", p.pid, p.uid, p.oom_score_adj, p.state, p.rss_kb, kind, p.cmdline);
     }

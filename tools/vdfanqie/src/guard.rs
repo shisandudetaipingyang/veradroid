@@ -72,7 +72,7 @@ impl GuardState {
             } else if is_noise_thread(&th.comm) {
                 active.insert(th.tid);
                 if !self.boosted_threads.contains_key(&th.tid) {
-                    ops.set_sched(th.tid, SCHED_OTHER); ops.set_nice(th.tid, 15); ops.set_ioprio(th.tid, IOPRIO_CLASS_IDLE, 0);
+                    ops.set_sched(th.tid, SCHED_OTHER); ops.set_nice(th.tid, 19); ops.set_ioprio(th.tid, IOPRIO_CLASS_IDLE, 0);
                     self.boosted_threads.insert(th.tid, (th.nice, ThreadRole::Noise));
                 }
             }
@@ -157,7 +157,10 @@ impl GuardState {
 }
 
 pub fn prefault_fanqie(app_dir: &Path) -> usize {
-    let mut n = ["oat/arm/base.odex", "oat/arm/base.art", "base.apk"].iter().filter(|r| fadvise_willneed(&app_dir.join(r))).count();
+    let mut n = ["oat/arm/base.odex", "oat/arm/base.art", "base.apk"].iter().filter(|r| {
+        let p = app_dir.join(r);
+        p.metadata().is_ok_and(|m| m.len() <= 96 * 1024 * 1024) && fadvise_willneed(&p)
+    }).count();
     if let Ok(rd) = fs::read_dir(app_dir.join("lib/arm")) { for e in rd.flatten() { if e.path().extension().is_some_and(|x| x == "so") && fadvise_willneed(&e.path()) { n += 1; } } }
     n
 }

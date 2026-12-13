@@ -61,7 +61,14 @@ pub fn is_blocked_telemetry_host(host: &str) -> bool {
     list.iter().any(|s| n >= s.len() && (n == s.len() || h[n - s.len() - 1] == b'.') && h[n - s.len()..].eq_ignore_ascii_case(s))
 }
 #[inline(always)] fn sw(hay: &[u8], n: &[u8]) -> bool { hay.len() >= n.len() && hay[..n.len()].eq_ignore_ascii_case(n) }
+// Shared networking and general plugin workers can serve chapter downloads.
+pub fn is_ad_worker(comm: &str) -> bool {
+    const PREFIXES: &[&[u8]] = &[b"pangolin", b"ttad", b"tt_ad", b"tt-ad", b"openadsdk", b"adsdk",
+        b"adplugin", b"ad-plugin", b"plugin-ad-", b"ttnet-log", b"ttnet_log", b"ttnet-metrics", b"gecko"];
+    PREFIXES.iter().any(|p| sw(comm.as_bytes(), p))
+}
 pub fn match_thread_nice(comm: &str) -> Option<i32> {
+    if is_ad_worker(comm) { return Some(19); }
     let b = comm.as_bytes(); if b.len() < 3 { return None; }
     let mut nice15 = false;
     for i in 0..b.len() {
@@ -107,6 +114,16 @@ fn classify_thread_cached(tid: i32) -> Option<i32> {
     let res = fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok().and_then(|c| match_thread_nice(c.trim()));
     slot.store(((tid as u32) << 8) | match res { Some(19) => 1, Some(_) => 2, None => 3 }, Ordering::Relaxed); res
 }
+pub const STATUS_PATH: &str = "/data/data/com.dragon.read/cache/ttnet/vdfanqie_shim.status";
+static DNS_HITS: AtomicU32 = AtomicU32::new(0);
+static SYNC_HITS: AtomicU32 = AtomicU32::new(0);
+static NICE_HITS: AtomicU32 = AtomicU32::new(0);
+fn write_status(path: &str, pid: i32, mb: i32) {
+    let tmp = format!("{path}.tmp.{pid}");
+    let line = format!("pid={pid} font_cache_mb={mb} dns_hits={} sync_hits={} nice_hits={}\n",
+        DNS_HITS.load(Ordering::Relaxed), SYNC_HITS.load(Ordering::Relaxed), NICE_HITS.load(Ordering::Relaxed));
+    if fs::write(&tmp, line).and_then(|_| fs::rename(&tmp, path)).is_err() { let _ = fs::remove_file(tmp); }
+}
 fn fanqie_tick() {
     let now = mono_sec();
     if G_SKIA_TUNED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
@@ -117,14 +134,18 @@ fn fanqie_tick() {
             let c = dlsym(std::ptr::null_mut(), b"_ZN10SkGraphics22SetFontCacheCountLimitEi\0".as_ptr() as *const c_char);
             if !c.is_null() { std::mem::transmute::<_, unsafe extern "C" fn(c_int)>(c)(16384); }
         }
-        let (pid, custom) = (unsafe { getpid() }, std::env::var("VDFANQIE_SHIM_STATUS").ok());
-        let p = custom.as_deref().unwrap_or("/data/local/tmp/vdfanqie_shim.status"); let tmp = format!("{p}.tmp.{pid}");
-        if fs::write(&tmp, format!("pid={pid} font_cache_mb={mb}\n")).is_ok() && fs::rename(&tmp, p).is_err() { let _ = fs::remove_file(&tmp); }
+        G_SKIA_TUNED.store(mb, Ordering::Release);
     }
+    let mb = G_SKIA_TUNED.load(Ordering::Acquire);
+    if mb < 4 { return; }
     let prev = G_THR_LAST_SEC.load(Ordering::Relaxed);
     if (prev == -100 || now < prev || now - prev >= 5) && G_THR_LAST_SEC.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+        let pid = unsafe { getpid() };
+        let custom = std::env::var("VDFANQIE_SHIM_STATUS").ok();
+        write_status(custom.as_deref().unwrap_or(STATUS_PATH), pid, mb);
         if let Ok(entries) = fs::read_dir("/proc/self/task") {
             for tid in entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()) {
+                if tid == pid { continue; }
                 if let Some(target) = fs::read_to_string(format!("/proc/self/task/{tid}/comm")).ok().and_then(|c| match_thread_nice(c.trim())) {
                     unsafe { let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0", setpriority as *const c_void); if !p.is_null() { let _ = std::mem::transmute::<_, unsafe extern "C" fn(c_int, c_uint, c_int) -> c_int>(p)(PRIO_PROCESS, tid as c_uint, target); } }
                 }
@@ -147,12 +168,16 @@ fn skip_sync(mode: i32, fanqie: bool, syncfs: bool, low_value: impl FnOnce() -> 
 unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym: &'static [u8], self_fn: *const c_void) -> c_int {
     let saved = *errno_ptr();
     let fanqie = is_fanqie_proc();
-    if fanqie && !is_syncfs { fanqie_tick(); }
     let skip = skip_sync(if fanqie { fastio_mode() } else { 0 }, fanqie, is_syncfs, || {
         fs::read_link(format!("/proc/self/fd/{fd}")).ok()
             .and_then(|p| p.to_str().map(is_wal_or_log_path)).unwrap_or(false)
     });
-    if skip { if fd < 0 || fcntl(fd, F_GETFD) < 0 { *errno_ptr() = EBADF; return -1; } *errno_ptr() = saved; return 0; }
+    if skip {
+        if fd < 0 || fcntl(fd, F_GETFD) < 0 { *errno_ptr() = EBADF; return -1; }
+        SYNC_HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    if fanqie && !is_syncfs { fanqie_tick(); }
+    if skip { *errno_ptr() = saved; return 0; }
     let p = resolve_next(slot, sym, self_fn); if p.is_null() { *errno_ptr() = ENOSYS; return -1; } *errno_ptr() = saved;
     std::mem::transmute::<_, unsafe extern "C" fn(c_int) -> c_int>(p)(fd)
 }
@@ -160,7 +185,7 @@ unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym
     let saved = *errno_ptr();
     if which == PRIO_PROCESS && prio > 0 && is_fanqie_proc() {
         let tid = if who == 0 { syscall(SYS_GETTID) as i32 } else { who as i32 };
-        if classify_thread_cached(tid).is_none() { prio = 0; }
+        if classify_thread_cached(tid).is_none() { NICE_HITS.fetch_add(1, Ordering::Relaxed); prio = 0; }
     }
     let p = resolve_next(&NEXT_SETPRIORITY, b"setpriority\0", setpriority as *const c_void);
     if p.is_null() { *errno_ptr() = ENOSYS; return -1; } *errno_ptr() = saved;
@@ -168,7 +193,7 @@ unsafe fn hook_fd_sync(fd: c_int, is_syncfs: bool, slot: &AtomicPtr<c_void>, sym
 }
 #[no_mangle] pub unsafe extern "C" fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const c_void, res: *mut *mut c_void) -> c_int {
     let saved = *errno_ptr();
-    if !node.is_null() && is_fanqie_proc() { if let Ok(host) = CStr::from_ptr(node).to_str() { if is_blocked_telemetry_host(host) { *errno_ptr() = saved; return EAI_NONAME; } } }
+    if !node.is_null() && is_fanqie_proc() { if let Ok(host) = CStr::from_ptr(node).to_str() { if is_blocked_telemetry_host(host) { DNS_HITS.fetch_add(1, Ordering::Relaxed); *errno_ptr() = saved; return EAI_NONAME; } } }
     let p = resolve_next(&NEXT_GETADDRINFO, b"getaddrinfo\0", getaddrinfo as *const c_void);
     if p.is_null() { *errno_ptr() = saved; return EAI_NONAME; } *errno_ptr() = saved;
     std::mem::transmute::<_, unsafe extern "C" fn(*const c_char, *const c_char, *const c_void, *mut *mut c_void) -> c_int>(p)(node, service, hints, res)
@@ -196,4 +221,20 @@ mod tests {
         G_TID_PRIO_CACHE[7 & TID_CACHE_MASK].store((7 << 8) | 1, Ordering::Relaxed); assert_eq!(classify_thread_cached(7), Some(19));
         G_TID_PRIO_CACHE[8 & TID_CACHE_MASK].store((8 << 8) | 3, Ordering::Relaxed); assert_eq!(classify_thread_cached(8), None);
     }
+}
+
+#[test]
+fn status_retries_and_replaces_counters() {
+    let dir = std::env::temp_dir().join(format!("fq-status-{}", std::process::id()));
+    let path = dir.join("status");
+    let save = || write_status(path.to_str().unwrap(), 77, 8);
+    save();
+    fs::create_dir_all(&dir).unwrap();
+    save();
+    assert!(fs::read_to_string(&path).unwrap().starts_with("pid=77 font_cache_mb=8 "));
+    DNS_HITS.fetch_add(1, Ordering::Relaxed);
+    save();
+    assert!(fs::read_to_string(&path).unwrap().contains("dns_hits=1 sync_hits=0 nice_hits=0"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -9,11 +9,13 @@ usage() {
 Usage:
   cloud-aot.sh package --pkg <pkg> --apk <base.apk> --boot-art <boot.art> \
       --odex <base.odex> [--art <base.art>] --out-dir <dir> --base-url <url> \
-      [--install-dir 1|2] [--tag <tag>] [--index <aot-index.json>]
+      [--filter speed|space|speed-profile] [--install-dir 1|2] [--tag <tag>] [--index <aot-index.json>]
   cloud-aot.sh harvest --pkg <pkg> --ssh-cmd <cmd> --out-dir <dir> --base-url <url> \
-      [--filter speed|space|speed-profile] [--no-compile] [--tag <tag>] [--index <aot-index.json>]
+      [--filter speed|space|speed-profile] [--profile <primary.prof>] [--no-compile] [--tag <tag>] [--index <aot-index.json>]
   cloud-aot.sh serve --dir <dir> [--port 8788]
   cloud-aot.sh verify --index <aot-index.json> --dir <dir>
+  --profile supplies a local binary ART profile matching the installed APK.
+  Without it speed-profile uses the device profile. Package checks the OAT header.
 USG
     exit 2
 }
@@ -26,11 +28,16 @@ odex_filter() {
     dd if="$1" bs=4096 count=4 2>/dev/null | tr '\0' '\n' 2>/dev/null | sed -n '/^compiler-filter$/{n;p;q;}'
 }
 
+check_filter() {
+    case "$1" in speed|space|speed-profile) ;; *) echo "Unsupported filter: $1" >&2; exit 2 ;; esac
+}
+
 cmd_package() {
-    pkg="" apk="" boot_art="" odex="" art="" out_dir="" base_url="" install_dir=1 tag="" index=""
+    pkg="" apk="" boot_art="" odex="" art="" out_dir="" base_url="" install_dir=1 expected="" tag="" index=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --pkg) pkg=$2; shift 2 ;;
+            --filter) check_filter "$2"; expected=$2; shift 2 ;;
             --apk) apk=$2; shift 2 ;;
             --boot-art) boot_art=$2; shift 2 ;;
             --odex) odex=$2; shift 2 ;;
@@ -64,6 +71,11 @@ cmd_package() {
     flt=$(odex_filter "$odex" || true)
     [ -n "$flt" ] || flt="unknown"
 
+    if [ -n "$expected" ] && [ "$expected" != "$flt" ]; then
+        echo "Expected $expected, got $flt in $odex" >&2
+        exit 1
+    fi
+
     suffix=""; [ "$install_dir" = 2 ] && suffix="-d2"
     tar_name="${tag}${suffix}.tar.gz"
     tar_path="$out_dir/$tar_name"
@@ -93,7 +105,7 @@ META
     rm -rf "$stage"
     trap - EXIT
 
-    python3 - "$index" "$pkg" "$apk_sha" "$boot_sha" "$install_dir" "$url" "$tar_sha" "$odex_sz" "$art_sz" "$tag" <<'PY'
+    python3 - "$index" "$pkg" "$apk_sha" "$boot_sha" "$install_dir" "$url" "$tar_sha" "$odex_sz" "$art_sz" "$tag" "$flt" <<'PY'
 import json, os, sys
 idx_path, pkg, apk_sha, boot_sha, dn, url, tar_sha, odex_sz, art_sz, tag = sys.argv[1:11]
 dn = int(dn)
@@ -113,6 +125,7 @@ if entry is None:
     entry = {"pkg": pkg, "apk_sha256": apk_sha, "bootart_sha256": boot_sha, "tag": tag}
     items.append(entry)
 
+entry["compiler_filter" if dn == 1 else "compiler_filter_d2"] = sys.argv[11]
 if dn == 1:
     entry["url"] = url
     entry["sha256"] = tar_sha
@@ -121,6 +134,7 @@ if dn == 1:
 else:
     entry["url_d2"] = url
     entry["sha256_d2"] = tar_sha
+    entry["odex_size_d2"], entry["art_size_d2"] = odex_sz, art_sz
     entry.setdefault("odex_size", odex_sz)
     entry.setdefault("art_size", art_sz)
 
@@ -134,14 +148,15 @@ PY
 }
 
 cmd_harvest() {
-    pkg="" ssh_cmd="" out_dir="" base_url="" flt="speed" index="" no_compile=0 tag=""
+    pkg="" ssh_cmd="" out_dir="" base_url="" flt="" profile="" index="" no_compile=0 tag=""
     while [ $# -gt 0 ]; do
         case "$1" in
             --pkg) pkg=$2; shift 2 ;;
             --ssh-cmd) ssh_cmd=$2; shift 2 ;;
             --out-dir) out_dir=$2; shift 2 ;;
             --base-url) base_url=${2%/}; shift 2 ;;
-            --filter) flt=$2; shift 2 ;;
+            --profile) profile=$2; shift 2 ;;
+            --filter) check_filter "$2"; flt=$2; shift 2 ;;
             --no-compile) no_compile=1; shift ;;
             --tag) tag=$2; shift 2 ;;
             --index) index=$2; shift 2 ;;
@@ -151,10 +166,40 @@ cmd_harvest() {
     [ -n "$pkg" ] && [ -n "$ssh_cmd" ] && [ -n "$out_dir" ] && [ -n "$base_url" ] || usage
     [ -n "$index" ] || index="$out_dir/aot-index.json"
 
+    case "$pkg" in *[!A-Za-z0-9_.]*|.*) usage ;; esac
+    if [ -n "$profile" ]; then
+        [ "$no_compile" = 0 ] && [ "${flt:-speed-profile}" = speed-profile ] || usage
+        [ -f "$profile" ] && [ "$(wc -c < "$profile")" -gt 8 ] &&
+            [ "$(od -An -tx1 -N4 "$profile" | tr -d ' ')" = 70726f00 ] || { echo "Invalid ART profile" >&2; exit 2; }
+        flt=speed-profile
+    fi
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     if [ "$no_compile" != 1 ]; then
-        $ssh_cmd "sh /mnt/base-us/veradroid/boot/ashell.sh 'am force-stop $pkg; cmd package compile -m $flt -f $pkg'"
+        flt=${flt:-speed}
+        shell=/mnt/base-us/veradroid/boot/ashell.sh
+        if [ -n "$profile" ]; then
+            # Temporarily substitute the reference profile. Keep the user's current
+            # profile untouched and restore the reference even on compile failure.
+            $ssh_cmd "set -e
+                sh $shell 'am force-stop $pkg' </dev/null
+                cd /mnt/base-us/system/veradroid/data/misc/profiles/ref/$pkg
+                tmp=primary.prof.cloud.\$\$
+                trap 'rm -f \$tmp; if [ -f \$tmp.save ]; then mv -f \$tmp.save primary.prof; elif [ -f \$tmp.new ]; then rm -f primary.prof \$tmp.new; fi' EXIT
+                umask 077
+                cat >\$tmp
+                test \$(wc -c <\$tmp) -eq $(wc -c < "$profile")
+                chown \$(stat -c %u /mnt/base-us/system/veradroid/data/data/$pkg) \$tmp
+                if [ -f primary.prof ]; then mv primary.prof \$tmp.save; else touch \$tmp.new; fi
+                mv \$tmp primary.prof
+                sh $shell 'cmd package compile --check-prof false -m speed-profile -f $pkg'" < "$profile"
+        else
+            if [ "$flt" = speed-profile ]; then
+                $ssh_cmd "cd /mnt/base-us/system/veradroid/data/misc/profiles && { test -s ref/$pkg/primary.prof || test -s cur/0/$pkg/primary.prof; }" ||
+                    { echo "Missing ART profile for $pkg" >&2; exit 1; }
+            fi
+            $ssh_cmd "sh $shell 'am force-stop $pkg; cmd package compile -m $flt -f $pkg'"
+        fi
     fi
     info=$($ssh_cmd "for d in /mnt/base-us/system/veradroid/data/app/${pkg}-*; do [ -f \"\$d/base.apk\" ] && echo \"\$d\"; done | head -n 1")
     [ -n "$info" ] || { echo "Package $pkg not found on target" >&2; exit 1; }
@@ -164,18 +209,18 @@ cmd_harvest() {
     $ssh_cmd "cat '$info/base.apk'" > "$work/base.apk"
     $ssh_cmd "cat '$info/oat/arm/base.odex'" > "$work/base.odex"
     has_art=$($ssh_cmd "[ -s '$info/oat/arm/base.art' ] && echo 1 || echo 0")
-    art_args=""
+    set --
     if [ "$has_art" = 1 ]; then
         $ssh_cmd "cat '$info/oat/arm/base.art'" > "$work/base.art"
-        art_args="--art $work/base.art"
+        set -- --art "$work/base.art"
     fi
 
-    tag_args=""
-    [ -n "$tag" ] && tag_args="--tag $tag"
-    # shellcheck disable=SC2086
-    cmd_package --pkg "$pkg" --apk "$work/base.apk" --boot-art "$work/boot.art" \
-        --odex "$work/base.odex" $art_args --out-dir "$out_dir" \
-        --base-url "$base_url" --install-dir "$dn" $tag_args --index "$index"
+    [ -z "$tag" ] || set -- "$@" --tag "$tag"
+    [ -z "$flt" ] || set -- "$@" --filter "$flt"
+    # Keep the packaging EXIT trap separate from the harvest workspace.
+    (cmd_package "$@" --pkg "$pkg" --apk "$work/base.apk" --boot-art "$work/boot.art" \
+        --odex "$work/base.odex" --out-dir "$out_dir" \
+        --base-url "$base_url" --install-dir "$dn" --index "$index")
 }
 
 cmd_serve() {
@@ -230,7 +275,14 @@ for it in items:
             for req in ("base.odex", "meta.txt"):
                 assert req in names, f"{fname}: missing {req}"
             meta = dict(line.split("=", 1) for line in tf.extractfile("meta.txt").read().decode().splitlines() if "=" in line)
-            need_art = int(meta.get("art_size", "0") or "0") > 0 or int(it.get("art_size", 0) or 0) > 0
+            suffix = "_d2" if dn == "2" else ""
+            expected = it.get("compiler_filter" + suffix)
+            if expected:
+                header = tf.extractfile("base.odex").read(16384)
+                assert expected == meta["compiler_filter"], f"{fname}: filter metadata mismatch"
+                if expected != "unknown":
+                    assert b"\0compiler-filter\0" + expected.encode() + b"\0" in b"\0" + header, f"{fname}: OAT filter mismatch"
+            need_art = int(meta.get("art_size", it.get("art_size" + suffix, 0)) or 0) > 0
             if need_art:
                 assert "base.art" in names, f"{fname}: missing base.art (art_size > 0)"
             assert meta.get("apk_sha256", "").lower() == apk_sha, f"{fname}: meta apk_sha256 mismatch"

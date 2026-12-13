@@ -25,11 +25,17 @@ macro_rules! cs { ($($n:literal, $p:literal, $k:literal, $r:literal;)*) => { &[$
     "com.umeng.message.NotificationProxyBroadcastReceiver", "<main>", "receiver", "Umeng notification proxy"; "com.umeng.message.UmengMessageCallbackHandlerService", "<main>", "service", "Umeng callback handler"; "com.umeng.UmengMessageHandler", "<main>", "service", "Umeng message handler"; "com.umeng.message.UmengDownloadResourceService", "<main>", "service", "Umeng download service";
     "com.huawei.MessageService", "<main>", "service", "Huawei push service"; "com.huawei.hms.support.api.push.PushMsgReceiver", "<main>", "receiver", "Huawei push receiver"; "com.huawei.hms.support.api.push.PushReceiver", "<main>", "receiver", "Huawei push receiver"; "com.vivo.push.sdk.service.MainCommandClientService", "<main>", "service", "vivo push service";
     "com.vivo.VivoPushMessageReceiver", "<main>", "receiver", "vivo push receiver";
+    "com.dragon.read.push.PushMessageHandler", "<main>", "service", "Vendor push dispatch";
+    "com.bytedance.applog.collector.Collector", "<main>", "receiver", "AppLog telemetry";
+    "com.ss.android.newmedia.redbadge.RedbadgeHandler", "<main>", "service", "Push badge updates";
+    "com.taobao.accs.data.MsgDistributeService", "<main>", "service", "ACCS push dispatch";
+    "org.android.agoo.accs.AgooService", "<main>", "service", "Agoo push bridge";
 };
 pub fn is_ui_critical_thread(pid: i32, tid: i32, comm: &str) -> bool {
     tid == pid || comm == "RenderThread" || comm == "UIThread" || comm.starts_with("hwuiTask")
 }
 pub fn is_noise_thread(comm: &str) -> bool {
+    if vdfanqie_shim::is_ad_worker(comm) { return true; }
     const PATS: &[&[u8]] = &[
         b"apm", b"npth", b"upload", b"report", b"metrics", b"tracker", b"umeng", b"accs", b"agoo", b"mipush",
         b"hms", b"luckydog", b"pangle", b"csj", b"tinker", b"gecko", b"push_", b"log_", b"logreaper",
@@ -46,7 +52,7 @@ pub fn emit_appslim_block() -> String {
     use std::fmt::Write;
     let mut out = String::from(concat!(
         "# ---- 番茄免费小说 5.6.3.32（56332）----\n",
-        "# 9 DEX / 68.2 MB：停用 :push / :pushservice / :smp 与主进程小部件、厂商推送、Mira 保活及开屏广告（共 63 项），\n",
+        "# 9 DEX / 68.2 MB：停用 :push / :pushservice / :smp 与主进程小部件、厂商推送、Mira 保活及开屏广告（共 68 项），\n",
         "# 保留主进程 ContentProvider、:downloader、:sandboxed_process* 与 :privileged_process*，确保书城、阅读与登录正常。\n",
         "com.dragon.read 56332 @default=on\n"
     ));
