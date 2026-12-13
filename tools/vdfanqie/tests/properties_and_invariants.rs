@@ -138,6 +138,10 @@ fn write_proc(
 fn prop_only_versioned_ad_activity_and_no_auth_disabled() {
     const AD: &str = "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity";
     assert_eq!(SLIM_COMPONENTS.len(), 68);
+    for name in ["com.taobao.accs.ChannelService", "com.taobao.accs.ChannelService$KernelService",
+                 "com.taobao.accs.internal.AccsJobService"] {
+        assert!(SLIM_COMPONENTS.iter().any(|c| c.name == name && c.kind == "service" && c.process == ":pushservice"));
+    }
     assert_eq!(SLIM_COMPONENTS.iter().filter(|c| c.kind == "activity").map(|c| c.name).collect::<Vec<_>>(), [AD]);
     for c in SLIM_COMPONENTS {
         assert!(c.name == AD || !c.name.ends_with("Activity"), "Activity forbidden: {}", c.name);
@@ -929,4 +933,28 @@ fn shim_status_reads_only_live_main_namespace() {
     assert!(!status().contains("999"));
     fs::write(&path, "pid=4321 dns_hits=42\n").unwrap();
     assert!(status().contains("shim: pid=4321 dns_hits=42"));
+    fs::write(tmp.0.join("4321/status"), "Uid:\t10010\nNSpid:\t4321 1234 1717\n").unwrap();
+    for pid in [4321, 1717, 1234, 171, 17170, 4581] {
+        fs::write(&path, format!("pid={pid} dns_hits=26\n")).unwrap();
+        assert_eq!(status().contains("dns_hits=26"), matches!(pid, 4321 | 1717));
+    }
+}
+
+#[test]
+fn shim_info_reports_domains_and_handles_closed_pipe() {
+    use std::process::Command;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_vdfanqie"));
+    cmd.arg("shim-info");
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    assert!(lines.next().unwrap().contains("28 blocked telemetry domains"));
+    for domain in vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS {
+        assert_eq!(lines.next().unwrap(), format!("  block: {domain}"));
+    }
+    assert_eq!(lines.next(), None);
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    assert!(cmd.stdout(writer).status().unwrap().success());
 }

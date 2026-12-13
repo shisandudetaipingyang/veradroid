@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::{env, path::{Path, PathBuf}, process, sync::atomic::{AtomicBool, Ordering}, thread, time::Duration};
+use std::{env, io::{self, Write}, path::{Path, PathBuf}, process, sync::atomic::{AtomicBool, Ordering}, thread, time::Duration};
 use vdfanqie::{axml, guard::{prefault_fanqie, GuardConfig, GuardState}, manifest::{emit_appslim_block, is_parasite_subprocess, DISPLAY_PROFILE, PACKAGE, SLIM_COMPONENTS, TARGET_VERSION_CODE, TARGET_VERSION_NAME}, procfs::{read_mem_snapshot, scan_android_procs}, sys::{mono_ms, LinuxOps}};
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 extern "C" fn handle_sig(_: i32) { STOP_REQUESTED.store(true, Ordering::SeqCst); }
@@ -28,7 +28,9 @@ fn cmd_status(cfg: &GuardConfig) -> i32 {
             let mut buf = [0; 256];
             let line = std::fs::File::open(path).and_then(|mut f| std::io::Read::read(&mut f, &mut buf)).ok()
                 .and_then(|n| std::str::from_utf8(&buf[..n]).ok()).map(str::trim)
-                .filter(|s| s.starts_with(&format!("pid={} ", p.pid)) && !s.contains(char::is_control));
+                .filter(|s| !s.contains(char::is_control))
+                .filter(|s| s.starts_with(&format!("pid={} ", p.pid))
+                    || p.ns_pid.is_some_and(|pid| s.starts_with(&format!("pid={pid} "))));
             println!("  shim: {}", line.unwrap_or("unavailable"));
         }
         let kind = if p.cmdline == PACKAGE { "main" } else if is_parasite_subprocess(&p.cmdline) { "parasite" } else { "subproc" };
@@ -68,15 +70,23 @@ fn parse_common_flags(args: &[String]) -> Result<(GuardConfig, bool), String> {
     }
     Ok((cfg, once))
 }
+// println! panics on a closed output pipe, which aborts release builds.
+fn write_shim_info(mut out: impl Write) -> io::Result<()> {
+    let domains = vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS;
+    writeln!(out, "libvdfanqie_shim.so: setpriority clamp + Skia 8MB/16384 + selective fastio + {} blocked telemetry domains", domains.len())?;
+    for d in domains { writeln!(out, "  block: {d}")?; }
+    out.flush()
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let code = match args.get(1).map(String::as_str) {
         Some("inspect-apk") => args.get(2).map_or_else(|| { usage(); 1 }, |p| cmd_inspect_apk(Path::new(p))),
-        Some("shim-info") => {
-            println!("libvdfanqie_shim.so: setpriority clamp + Skia 8MB/16384 + selective fastio + {} blocked telemetry domains", vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS.len());
-            for d in vdfanqie_shim::BLOCKED_TELEMETRY_DOMAINS { println!("  block: {d}"); }
-            0
-        }
+        Some("shim-info") => match write_shim_info(io::stdout().lock()) {
+            Ok(()) => 0,
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
+            Err(e) => { let _ = writeln!(io::stderr(), "shim-info: {e}"); 1 }
+        },
         Some("emit-appslim") => { print!("{}", emit_appslim_block()); 0 }
         Some("guard") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("error: {e}"); 1 }, |(c, o)| cmd_guard(&c, o)),
         Some("status") => parse_common_flags(&args[2..]).map_or_else(|e| { eprintln!("error: {e}"); 1 }, |(c, _)| cmd_status(&c)),

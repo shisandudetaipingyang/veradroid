@@ -139,7 +139,7 @@ printf 'FANQIE_APK_PAYLOAD_5.6.3.32' > "$T/src/fanqie.apk"
 make_odex "$T/src/fanqie.odex" "FANQIE_SPEED_ODEX"
 sh tools/cloud-aot.sh package --pkg com.dragon.read --apk "$T/src/fanqie.apk" \
     --boot-art "$T/r/system/framework/arm/boot.art" --odex "$T/src/fanqie.odex" \
-    --out-dir "$T/repo" --base-url "$BASE_URL" --install-dir 1 --tag fanqie-56332 >/dev/null
+    --out-dir "$T/repo" --base-url "$BASE_URL" --install-dir 1 --tag fanqie-5.6.3.32-speed >/dev/null
 # Restore corrupted langeasy tarball before re-verifying full index
 sh tools/cloud-aot.sh package --pkg cn.com.langeasy.LangEasyLexis --apk "$T/src/langeasy.apk" \
     --boot-art "$T/r/system/framework/arm/boot.art" --odex "$T/src/langeasy.odex" --art "$T/src/langeasy.art" \
@@ -191,7 +191,7 @@ esac
 EOF
 harvest() {
     sh tools/cloud-aot.sh harvest --pkg com.dragon.read --ssh-cmd "$T/bin/remote" \
-        --base-url "$BASE_URL" --out-dir "$T/repo" --tag fanqie-56332 --filter speed-profile "$@"
+        --base-url "$BASE_URL" --out-dir "$T/repo" --tag fanqie-5.6.3.32-pgo --filter speed-profile "$@"
 }
 if harvest --no-compile >/dev/null 2>&1; then fail "accepted speed as PGO"; fi
 if harvest --profile "$T/src/fanqie.apk" >/dev/null 2>&1; then fail "accepted non-profile"; fi
@@ -202,6 +202,13 @@ harvest --profile "$T/primary.prof" >/dev/null
 harvest --no-compile >/dev/null
 sh tools/cloud-aot.sh verify --index "$T/repo/aot-index.json" --dir "$T/repo"
 grep -q '"compiler_filter": "speed-profile"' "$T/repo/aot-index.json" || fail "missing PGO metadata"
+
+python3 - "$T/repo/aot-index.json" <<'PYTAG' || fail "stale or duplicate Fanqie tag"
+import json, sys
+with open(sys.argv[1]) as f:
+    entries = [a for a in json.load(f)["apps"] if a["pkg"] == "com.dragon.read"]
+assert [a["tag"] for a in entries] == ["fanqie-5.6.3.32-pgo"]
+PYTAG
 
 # T12: explicitly migrate full speed to PGO and retain odex-only PGO on boot.
 oat="$T/sys/data/app/com.dragon.read-1/oat/arm"

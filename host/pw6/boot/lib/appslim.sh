@@ -52,10 +52,15 @@ appslim_apply() {
     case "$as_why" in appset|cmd|restore) ;; *)
         [ "$as_p" = "$(cat $W/appprof.pkg 2>/dev/null)" ] && for _as_pid in $(pidof "$as_p" 2>/dev/null); do
             _as_adj=$(cat "/proc/$_as_pid/oom_score_adj" 2>/dev/null)
-            [ -n "$_as_adj" ] && [ "$_as_adj" -le 100 ] 2>/dev/null && { t "appslim: $as_p skipped (running in foreground)"; return 0; }
+            [ -n "$_as_adj" ] && [ "$_as_adj" -le 100 ] 2>/dev/null && {
+                # The batch still records the installed version. Retry once Fanqie leaves the foreground.
+                [ "$as_p" = com.dragon.read ] && : > "$W/appslim.fanqie.pending"
+                t "appslim: $as_p skipped (running in foreground)"; return 0
+            }
         done ;;
     esac; mkdir -p "$APPSLIM_DIR" 2>/dev/null; as_l="$APPSLIM_DIR/$as_p.list"
     vd_in >/dev/null 2>&1 && [ "$(adb_sh 'getprop sys.boot_completed' 2>/dev/null | tr -d '\r\n')" = 1 ] || return 0
+    [ "$as_p" = com.dragon.read ] && rm -f "$W/appslim.fanqie.pending"
     if [ "$as_why" != install ] && [ -s "$SYS/data/system/packages.xml" ] && [ ! -f "$SYS/data/system/packages-backup.xml" ]; then as_vc=$(appslim_vc "$as_p"); else as_vc=$(appslim_vc_live "$as_p"); fi
     if [ -z "$as_vc" ]; then
         [ -s "$SYS/data/system/packages.xml" ] && [ ! -f "$SYS/data/system/packages-backup.xml" ] || return 0
@@ -119,6 +124,26 @@ appslim_all() {
 appslim_sig() { awk 'NR==FNR{if(!/^[ \t]*(#|$)/)P[$1]=1;next}/<package /&&match($0,/name="[^"]+"/){p=substr($0,RSTART+6,RLENGTH-7);if((p in P)&&match($0,/version="[0-9]+"/))V[p]=substr($0,RSTART+9,RLENGTH-10)}END{for(p in P)print p" "V[p]}' "$APPSLIM_CONF" "$SYS/data/system/packages.xml" 2>/dev/null | sort; }
 appslim_tick() {
     [ -f $W/booted ] && [ ! -d $W/appslim.lock ] && [ -f $W/appslim.sig ] || return 0
+    # Component overrides can change without a package version change. Only
+    # recheck a channel we previously disabled, and let PM confirm live state.
+    at_xml="$SYS/data/system/users/0/package-restrictions.xml"
+    at_list="$APPSLIM_DIR/com.dragon.read.list"
+    if [ -s "$at_list" ] && [ -f "$at_xml" ] && { [ ! -f "$W/appslim.fanqie.checked" ] || [ "$at_xml" -nt "$W/appslim.fanqie.checked" ]; }; then
+        : > "$W/appslim.fanqie.checked"
+        if grep -q '^com\.taobao\.accs\.ChannelService ' "$at_list" && awk '
+            /<pkg / { fan = index($0, "name=\"com.dragon.read\""); enabled = 0 }
+            /<enabled-components>/ { enabled = fan }
+            /<\/enabled-components>|<\/pkg>/ { enabled = 0 }
+            enabled && index($0, "name=\"com.taobao.accs.ChannelService\"") { found = 1; exit }
+            END { exit !found }
+        ' "$at_xml"; then
+            : > "$W/appslim.fanqie.pending"
+        fi
+    fi
+    if [ -f "$W/appslim.fanqie.pending" ] && [ "$(cat "$W/appprof.pkg" 2>/dev/null)" != com.dragon.read ]; then
+        ( appslim_apply com.dragon.read retry ) &
+        return 0
+    fi
     at_m=$(stat -c %Y "$SYS/data/system/packages.xml" 2>/dev/null) || return 0; [ "$at_m" = "$(cat $W/appslim.mtime 2>/dev/null)" ] && return 0
     at_s=$(appslim_sig); [ "$at_s" = "$(cat $W/appslim.sig 2>/dev/null)" ] && { echo "$at_m" > $W/appslim.mtime; return 0; }
     ( appslim_all update 0 && echo "$at_m" > $W/appslim.mtime ) &

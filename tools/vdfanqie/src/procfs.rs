@@ -6,7 +6,7 @@ pub struct MemSnapshot { pub mem_total_kb: u64, pub mem_available_kb: u64, pub s
 #[derive(Debug, Clone)]
 pub struct ThreadInfo { pub tid: i32, pub comm: String, pub nice: i32 }
 #[derive(Debug, Clone)]
-pub struct ProcInfo { pub pid: i32, pub uid: u32, pub cmdline: String, pub oom_score_adj: i32, pub state: char, pub rss_kb: u64, pub threads: Vec<ThreadInfo> }
+pub struct ProcInfo { pub pid: i32, pub ns_pid: Option<i32>, pub uid: u32, pub cmdline: String, pub oom_score_adj: i32, pub state: char, pub rss_kb: u64, pub threads: Vec<ThreadInfo> }
 fn read_stack<'a>(path: &Path, buf: &'a mut [u8]) -> Option<&'a str> {
     let n = File::open(path).ok()?.read(buf).ok()?;
     std::str::from_utf8(&buf[..n]).ok()
@@ -36,6 +36,24 @@ pub fn parse_stat_state_and_nice(stat_str: &str) -> (char, i32) {
     let Some(rp) = stat_str.rfind(')') else { return ('?', 0); }; let mut it = stat_str[rp + 1..].split_whitespace();
     (it.next().and_then(|s| s.chars().next()).unwrap_or('?'), it.nth(15).and_then(|s| s.parse().ok()).unwrap_or(0))
 }
+fn innermost_pid(status: &str, host: i32) -> Option<i32> {
+    let field = status.lines().find_map(|line| line.strip_prefix("NSpid:"))?;
+    let mut ids = field.split_ascii_whitespace().map(|s| s.parse::<i32>().ok().filter(|&p| p > 0));
+    if ids.next()?? != host { return None; }
+    ids.try_fold(host, |_, pid| pid)
+}
+
+#[test]
+fn namespace_pid_chain() {
+    for depth in 1..=32 {
+        let chain = (1..=depth).map(|id| id.to_string()).collect::<Vec<_>>().join("\t ");
+        assert_eq!(innermost_pid(&format!("Pid: 1\nNSpid:\t{chain}\nUid: 10000"), 1), Some(depth));
+    }
+    for bad in ["", "NStgid: 1 2", "NSpid:", "NSpid: 2 3", "NSpid: 1 x 3", "NSpid: 1 0", "NSpid: 1 2147483648"] {
+        assert_eq!(innermost_pid(bad, 1), None);
+    }
+}
+
 fn parse_uid_and_rss(status: &str) -> (u32, u64) {
     let (mut uid, mut rss) = (0, 0);
     for line in status.lines() {
@@ -71,7 +89,8 @@ pub fn scan_android_procs(proc_root: &Path, read_threads_for_dragon: bool) -> Ve
         let oom_score_adj = read_stack(&pdir.join("oom_score_adj"), &mut ob).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         let state = read_stack(&pdir.join("stat"), &mut stb).map_or('?', |s| parse_stat_state_and_nice(s).0);
         let threads = if read_threads_for_dragon && cmdline == "com.dragon.read" { read_threads_dir(&pdir).unwrap_or_default() } else { Vec::new() };
-        procs.push(ProcInfo { pid, uid, cmdline, oom_score_adj, state, rss_kb, threads });
+        let ns_pid = if cmdline == "com.dragon.read" { innermost_pid(status, pid) } else { None };
+        procs.push(ProcInfo { pid, ns_pid, uid, cmdline, oom_score_adj, state, rss_kb, threads });
     }
     procs
 }

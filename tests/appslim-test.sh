@@ -156,11 +156,36 @@ out=$(run 'appslim_tick; sleep 1; appslim_tick; wait')
 # Exercise the production version gate, including a mixed restore/disable update.
 grep '^com.dragon.read ' "$C" >> "$T/vd/boot/appslim.conf"
 push=com.dragon.read.push.PushMessageHandler
-printf '%s\n' "$ad" "$push" > "$T/pm/classes.com.dragon.read"
+channel=com.taobao.accs.ChannelService
+kernel='com.taobao.accs.ChannelService$KernelService'
+job=com.taobao.accs.internal.AccsJobService
+printf '%s\n' "$ad" "$push" "$channel" "$kernel" "$job" > "$T/pm/classes.com.dragon.read"
 echo 56332 > "$T/pm/vc.com.dragon.read"; pkgxml
-run 'appslim_apply com.dragon.read boot' >/dev/null
+echo com.dragon.read > "$T/w/appprof.pkg"
+run 'pidof() { echo $$; }; appslim_all boot; appslim_tick; wait' >/dev/null
+[ -f "$T/w/appslim.fanqie.pending" ] || fail "foreground Fanqie skipped without retry"
+[ -z "$(state com.dragon.read "$channel")" ] || fail "foreground ChannelService touched"
+rm -f "$T/w/appprof.pkg"
+run 'appslim_tick; wait' >/dev/null
+[ ! -f "$T/w/appslim.fanqie.pending" ] || fail "Fanqie retry still pending"
+for service in "$channel" "$kernel" "$job"; do
+    [ "$(state com.dragon.read "$service")" = 2 ] || fail "56332 $service still enabled"
+done
 [ "$(state com.dragon.read "$ad")" = 2 ] || fail "56332 ad splash still enabled"
 [ "$(state com.dragon.read "$push")" = 2 ] || fail "push service still enabled"
+# Explicit ACCS re-enable without an APK update.
+mkdir -p "$T/sys/data/system/users/0"
+sed -i "s/^$channel 2$/$channel 1/" "$T/pm/state.com.dragon.read"
+cat > "$T/sys/data/system/users/0/package-restrictions.xml" <<XML
+<pkg name="com.dragon.read">
+    <enabled-components>
+        <item name="$channel" />
+    </enabled-components>
+</pkg>
+XML
+run 'appslim_tick; wait' >/dev/null
+[ "$(state com.dragon.read "$channel")" = 2 ] || fail "same-version ACCS re-enable missed"
+grep -qxF "$channel 0" "$T/sys/appslim/com.dragon.read.list" || fail "ACCS restore state lost"
 echo 56333 > "$T/pm/vc.com.dragon.read"; pkgxml
 run 'appslim_pm() { return 1; }; appslim_apply com.dragon.read update' >/dev/null
 grep -qF "$ad 0" "$T/sys/appslim/com.dragon.read.list" || fail "lost restore on missing PM reply"

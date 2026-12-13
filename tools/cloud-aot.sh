@@ -122,9 +122,10 @@ for it in items:
         entry = it
         break
 if entry is None:
-    entry = {"pkg": pkg, "apk_sha256": apk_sha, "bootart_sha256": boot_sha, "tag": tag}
+    entry = {"pkg": pkg, "apk_sha256": apk_sha, "bootart_sha256": boot_sha}
     items.append(entry)
 
+entry["tag"] = tag
 entry["compiler_filter" if dn == 1 else "compiler_filter_d2"] = sys.argv[11]
 if dn == 1:
     entry["url"] = url
