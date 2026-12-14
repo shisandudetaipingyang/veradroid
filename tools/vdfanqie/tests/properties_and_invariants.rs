@@ -230,11 +230,21 @@ fn prop_bug_pushservice_frozen_regardless_of_oom_adj_no_sigkill() {
         let kills = ops.signals.iter().filter(|&&(_, s)| s == SIGKILL).count();
         let stops = ops.signals.iter().filter(|&&(_, s)| s == SIGSTOP).count();
         assert_eq!(kills, 0, "case {i}: parasite {cmd} (adj={adj}) must NEVER be SIGKILLed");
-        assert_eq!(stops, 1, "case {i}: parasite {cmd} (adj={adj}) must be SIGSTOPped exactly once");
-
-        ops.signals.clear();
-        st.shutdown(&mut ops);
-        assert_eq!(ops.signals, vec![(pid, SIGCONT)]);
+        if sfx == ":pushservice" {
+            // Live pw6 verified: Fanqie foreground SDK re-enables ChannelService, so SIGSTOPping
+            // :pushservice triggers 20s ActivityManager bg ANR loops. Demote via SCHED_IDLE + IOPRIO_CLASS_IDLE only.
+            assert_eq!(stops, 0, "case {i}: :pushservice (adj={adj}) must NOT be SIGSTOPped (causes bg ANR)");
+            assert!(ops.sched_calls.contains(&(pid, vdfanqie::sys::SCHED_IDLE)));
+            assert!(ops.ioprio_calls.contains(&(pid, vdfanqie::sys::IOPRIO_CLASS_IDLE, 0)));
+            ops.signals.clear();
+            st.shutdown(&mut ops);
+            assert!(ops.signals.is_empty());
+        } else {
+            assert_eq!(stops, 1, "case {i}: parasite {cmd} (adj={adj}) must be SIGSTOPped exactly once");
+            ops.signals.clear();
+            st.shutdown(&mut ops);
+            assert_eq!(ops.signals, vec![(pid, SIGCONT)]);
+        }
     }
 }
 
@@ -835,7 +845,7 @@ fn prop_bug_external_sigcont_on_parasite_is_refrozen() {
     fs::create_dir_all(&work_dir).unwrap();
     write_mem(&proc_root, 200_000, 0);
     let pid = 31610;
-    write_proc(&proc_root, pid, 10010, "com.dragon.read:pushservice", 800, 'S', 120_000, &[]);
+    write_proc(&proc_root, pid, 10010, "com.dragon.read:push", 800, 'S', 120_000, &[]);
     let cfg = GuardConfig { proc_root: proc_root.clone(), work_dir, ..Default::default() };
     let mut st = GuardState::new();
     let mut ops = MockOps::default();
@@ -843,13 +853,13 @@ fn prop_bug_external_sigcont_on_parasite_is_refrozen() {
     st.tick(&cfg, 1000, &mut ops);
     assert_eq!(ops.signals, vec![(pid, SIGSTOP)]);
     // Kernel transitions state to 'T'
-    write_proc(&proc_root, pid, 10010, "com.dragon.read:pushservice", 800, 'T', 120_000, &[]);
+    write_proc(&proc_root, pid, 10010, "com.dragon.read:push", 800, 'T', 120_000, &[]);
     ops.signals.clear();
     st.tick(&cfg, 3500, &mut ops);
     assert!(ops.signals.is_empty(), "must not re-SIGSTOP while state == 'T'");
 
     // External SIGCONT wakes parasite back to 'S'
-    write_proc(&proc_root, pid, 10010, "com.dragon.read:pushservice", 800, 'S', 120_000, &[]);
+    write_proc(&proc_root, pid, 10010, "com.dragon.read:push", 800, 'S', 120_000, &[]);
     st.tick(&cfg, 6000, &mut ops);
     assert_eq!(ops.signals, vec![(pid, SIGSTOP)], "must immediately re-SIGSTOP after external SIGCONT");
 }

@@ -44,6 +44,7 @@ pub fn is_noise_thread(comm: &str) -> bool {
     let h = comm.as_bytes();
     PATS.iter().any(|p| h.len() >= p.len() && h.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p)))
 }
+pub fn is_pushservice_process(cmdline: &str) -> bool { cmdline == "com.dragon.read:pushservice" }
 pub fn is_parasite_subprocess(cmdline: &str) -> bool {
     const P: &[&str] = &["push", "pushservice", "smp", "miniapp", "minigame", "uploadLogProcess", "apm_memory_upload", "widgetProvider", "mist", "depths"];
     cmdline.strip_prefix("com.dragon.read:").is_some_and(|s| P.iter().any(|p| s.starts_with(p)))

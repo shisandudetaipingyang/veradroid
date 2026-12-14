@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, time::UNIX_EPOCH};
-use crate::manifest::{is_noise_thread, is_parasite_subprocess, is_ui_critical_thread, PACKAGE};
+use crate::manifest::{is_noise_thread, is_parasite_subprocess, is_pushservice_process, is_ui_critical_thread, PACKAGE};
 use crate::procfs::{read_dragon_threads, read_mem_snapshot, scan_android_procs, ThreadInfo};
 use crate::sys::{fadvise_willneed, SysOps, IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, SCHED_IDLE, SCHED_OTHER, SIGCONT, SIGKILL, SIGSTOP};
 #[derive(Debug, Clone)]
@@ -137,7 +137,7 @@ impl GuardState {
         for p in procs.iter().filter(|p| is_parasite_subprocess(&p.cmdline)) {
             if self.demoted_parasites.insert(p.pid) { ops.set_sched(p.pid, SCHED_IDLE); ops.set_ioprio(p.pid, IOPRIO_CLASS_IDLE, 0); }
             if p.state == 'T' { self.seen_stopped.insert(p.pid); } else if self.seen_stopped.remove(&p.pid) { self.frozen_pids.remove(&p.pid); }
-            if p.state != 'T' && !self.frozen_pids.contains(&p.pid) && ops.send_signal(p.pid, SIGSTOP) { self.frozen_pids.insert(p.pid); }
+            if !is_pushservice_process(&p.cmdline) && p.state != 'T' && !self.frozen_pids.contains(&p.pid) && ops.send_signal(p.pid, SIGSTOP) { self.frozen_pids.insert(p.pid); }
         }
         let to_thaw: Vec<i32> = procs.iter().filter(|p| self.frozen_pids.contains(&p.pid) && !is_parasite_subprocess(&p.cmdline) && (p.oom_score_adj < 900 || is_protected_pkg(&p.cmdline, &cfg.excludes))).map(|p| p.pid).collect();
         for pid in to_thaw { if ops.send_signal(pid, SIGCONT) { self.frozen_pids.remove(&pid); } }

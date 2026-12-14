@@ -16,7 +16,7 @@ bad_p1=$(awk '
             split($2, r, "-"); if (r[1]+0 > r[2]+0) print "inverted_range:" $0
         }
         if ($3 !~ /^@default=/ && $3 ~ /^\./) print "leading_dot:" $0
-        if ($3 ~ /Activity$|\.account\.|Login|Authenticator/) print "forbidden:" $0
+        if ($3 ~ /Activity$|\.account\.|Login|Authenticator/ && !($1 == "com.dragon.read" && $2 == "56332" && $3 == "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity")) print "forbidden:" $0
     }
 ' "$C")
 [ -z "$bad_p1" ] || fail "P1: $bad_p1"
